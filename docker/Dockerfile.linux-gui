@@ -4,8 +4,12 @@
 # script-driven verification (Xvfb + xdotool + scrot, no human involved).
 #
 # This runs a virtual X server (Xvfb) + a minimal window manager (openbox) +
-# a terminal (xterm, so you have somewhere to type/copy text from) + a VNC
-# server (x11vnc) + noVNC (a browser-based VNC client served over HTTP via
+# a terminal (xterm, so you have somewhere to type/copy text from) + a tiny
+# GTK text entry (paste_target.c, built below) to visually confirm
+# auto-paste — xterm/bash doesn't bind Ctrl+V to paste (readline treats it
+# as quoted-insert instead), so it can't show a synthesized paste landing
+# as visible text the way a normal GUI text field can — + a VNC server
+# (x11vnc) + noVNC (a browser-based VNC client served over HTTP via
 # websockify), so you can connect either with a native VNC client (e.g.
 # macOS's built-in Screen Sharing) or, more reliably, just a browser tab.
 #
@@ -45,6 +49,8 @@ WORKDIR /app
 COPY . .
 
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel
+
+RUN gcc docker/paste_target.c -o /usr/local/bin/paste-target $(pkg-config --cflags --libs gtk+-3.0)
 
 COPY docker/start-gui-session.sh /usr/local/bin/start-gui-session.sh
 RUN chmod +x /usr/local/bin/start-gui-session.sh

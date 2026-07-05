@@ -21,6 +21,14 @@ sleep 1
 echo "Starting a terminal (xterm) so you have somewhere to copy text from..."
 xterm -geometry 100x30+40+40 &
 
+# xterm/bash doesn't bind Ctrl+V to paste (readline treats it as
+# quoted-insert instead), so it can't show a synthesized auto-paste landing
+# as visible text. This plain GTK entry does bind Ctrl+V like any normal GUI
+# text field — click into it before selecting an entry in the popup to see
+# the pasted text actually appear.
+echo "Starting a GTK paste-test window so you can see auto-paste land..."
+paste-target &
+
 # Use a friendlier hotkey for manual testing over VNC: Ctrl+Alt+V. The
 # project's default is Cmd+Shift+V (Super+Shift+V on Linux), but a genuine
 # Super keypress isn't reliably deliverable through every VNC client — macOS
