@@ -23,7 +23,7 @@ set(CORE_SOURCES
 if(APPLE)
     list(APPEND CORE_SOURCES src/platform/clipboard_mac.mm src/platform/service_unix.cpp src/platform/hotkey_mac.mm src/platform/window_mac.mm)
 elseif(WIN32)
-    list(APPEND CORE_SOURCES src/platform/clipboard_win.cpp src/platform/service_win.cpp)
+    list(APPEND CORE_SOURCES src/platform/clipboard_win.cpp src/platform/service_win.cpp src/platform/hotkey_win.cpp src/platform/window_win.cpp)
 elseif(UNIX)
     list(APPEND CORE_SOURCES src/platform/clipboard_linux.cpp src/platform/service_unix.cpp src/platform/hotkey_linux.cpp src/platform/window_linux.cpp)
 endif()
@@ -48,11 +48,22 @@ if(APPLE)
         "-framework ApplicationServices"
     )
 elseif(WIN32)
-    # user32: clipboard APIs.  ws2_32: Winsock, used by service_win.cpp for the
-    # local IPC socket. ws2_32 must be declared here rather than relying on the
-    # MSVC-only `#pragma comment(lib, "Ws2_32.lib")` in service_win.cpp, which
-    # other toolchains (MinGW/GCC, Clang) silently ignore.
+    # user32: clipboard APIs, RegisterHotKey (hotkey_win.cpp), and window/
+    # control creation + SendInput for the synthesized paste keystroke
+    # (window_win.cpp) — all native Win32, no extra dependency needed here,
+    # unlike Linux's GTK3 requirement (see that branch's comment for why).
+    # ws2_32: Winsock, used by service_win.cpp for the local IPC socket.
+    # ws2_32 must be declared here rather than relying on the MSVC-only
+    # `#pragma comment(lib, "Ws2_32.lib")` in service_win.cpp, which other
+    # toolchains (MinGW/GCC, Clang) silently ignore.
     target_link_libraries(clipboard_core PUBLIC user32 ws2_32)
+
+    # UNICODE/_UNICODE make system constants like IDC_ARROW resolve to their
+    # wide-string (W) form consistently with the explicit *W-suffixed API
+    # calls used throughout (CreateWindowExW, RegisterClassExW, etc.) —
+    # without this, MAKEINTRESOURCE-based constants default to their ANSI
+    # (char*) form and fail to compile against the *W functions.
+    target_compile_definitions(clipboard_core PUBLIC UNICODE _UNICODE)
 elseif(UNIX)
     # Requires libx11-dev, libxfixes-dev, libxtst-dev, libgtk-3-dev, and
     # pkg-config on Debian/Ubuntu.

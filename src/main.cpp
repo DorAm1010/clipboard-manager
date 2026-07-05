@@ -3,11 +3,9 @@
 #include "ansi.h"
 #include "platform/service.hpp"
 
-// Global hotkey listener for the popup window. Implemented on macOS
-// (hotkey_mac.mm) and Linux (hotkey_linux.cpp) so far; every use of Hotkey::
-// below is therefore guarded with #if defined(__APPLE__) || defined(__linux__)
-// so the Windows build never needs to link symbols that don't exist yet there.
-#if defined(__APPLE__) || defined(__linux__)
+// Global hotkey listener for the popup window, implemented on all three
+// platforms now (hotkey_mac.mm, hotkey_linux.cpp, hotkey_win.cpp).
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 #include "platform/hotkey.h"
 #endif
 
@@ -76,7 +74,7 @@ void handleSignal(int /*signum*/)
         g_manager->stop();
     }
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     Hotkey::requestStop();
 #endif
 
@@ -461,14 +459,13 @@ void runAsDaemon()
     std::thread socketThread([&manager]()
                              { Service::createHistoryRequestSocket(manager); });
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     // Register the global hotkey and block THIS (main) thread pumping its
-    // event loop (Carbon/CoreFoundation on macOS, X11 on Linux — see
-    // hotkey_mac.mm / hotkey_linux.cpp). monitorThread and socketThread keep
-    // running exactly as before on their own threads. handleSignal() calls
-    // Hotkey::requestStop() to unblock this on shutdown. On Linux there is no
-    // popup window yet (STEP 1 of that port) — runEventLoop()'s handler just
-    // logs when the hotkey fires.
+    // event loop (Carbon/CoreFoundation on macOS, X11 on Linux, a Win32
+    // message loop on Windows — see hotkey_mac.mm / hotkey_linux.cpp /
+    // hotkey_win.cpp). monitorThread and socketThread keep running exactly
+    // as before on their own threads. handleSignal() calls
+    // Hotkey::requestStop() to unblock this on shutdown.
     Hotkey::runEventLoop(manager);
 #endif
 

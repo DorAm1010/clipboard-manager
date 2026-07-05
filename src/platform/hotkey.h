@@ -2,10 +2,8 @@
 
 #include "ClipboardManager.h"
 
-// Cross-platform declaration for the global-hotkey listener. Implemented on
-// macOS (hotkey_mac.mm) and Linux (hotkey_linux.cpp) so far; Windows will get
-// its own hotkey_win.cpp in a later step, and main.cpp only calls into this
-// on the platforms where it's implemented (see the #if in main.cpp).
+// Cross-platform declaration for the global-hotkey listener, implemented on
+// all three platforms (hotkey_mac.mm, hotkey_linux.cpp, hotkey_win.cpp).
 namespace Hotkey
 {
     /**
@@ -14,7 +12,9 @@ namespace Hotkey
      *
      * This MUST run on the same thread that registered the hotkey — on macOS
      * that means the main thread, since Carbon/CoreFoundation event delivery
-     * for a process-wide hotkey is tied to that thread's run loop.
+     * for a process-wide hotkey is tied to that thread's run loop. On Windows,
+     * RegisterHotKey associates the hotkey with the calling thread, so the
+     * same constraint applies there too.
      *
      * @param manager  The running ClipboardManager. A reference is kept for
      *                 the lifetime of the event loop so the hotkey handler can
