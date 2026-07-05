@@ -47,16 +47,37 @@ jobs:
               if: runner.os == 'Linux'
               run: |
                   xvfb-run --auto-servernum ./build/clipboard-manager -d --foreground > daemon_smoke.log 2>&1 &
-                  sleep 2
-                  if ! grep -q "Registered" daemon_smoke.log; then
-                      echo "Daemon did not report a registered hotkey:"
+
+                  # Poll for up to 10s instead of a single fixed sleep. A cold
+                  # Xvfb/GTK start (xkbcomp compiling the keymap, GTK scanning
+                  # icon themes/fontconfig for the first time) can occasionally
+                  # take longer than a couple of seconds on a loaded/shared CI
+                  # runner — a fixed short sleep flaked here even though the
+                  # daemon was still starting cleanly, just hadn't printed yet
+                  # (confirmed via the orphaned-process cleanup log on the
+                  # failing runs: the process was still alive at job end).
+                  registered=0
+                  for _ in $(seq 1 20); do
+                      if grep -q "Registered" daemon_smoke.log 2>/dev/null; then
+                          registered=1
+                          break
+                      fi
+                      sleep 0.5
+                  done
+
+                  # Always attempt to stop the daemon, whether or not it
+                  # registered in time — pkill by pattern rather than tracking
+                  # a PID directly, since the backgrounded process is
+                  # xvfb-run's own wrapper script, and a signal sent to that
+                  # PID is not guaranteed to reach the actual clipboard-manager
+                  # child it launches.
+                  if [ "$registered" -ne 1 ]; then
+                      echo "Daemon did not report a registered hotkey within 10s:"
                       cat daemon_smoke.log
+                      pkill -TERM -f "build/clipboard-manager -d --foreground" || true
                       exit 1
                   fi
-                  # pkill by pattern rather than tracking a PID directly: the
-                  # backgrounded process is xvfb-run's own wrapper script, and
-                  # a signal sent to that PID is not guaranteed to reach the
-                  # actual clipboard-manager child it launches.
+
                   pkill -TERM -f "build/clipboard-manager -d --foreground"
                   sleep 1
                   cat daemon_smoke.log
