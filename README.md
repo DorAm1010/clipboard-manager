@@ -1,14 +1,24 @@
 # Clipboard Manager
 
-A lightweight, cross-platform clipboard history manager written in C++.  
-Copy anything — the manager quietly records it so you can retrieve it later.
+A lightweight, cross-platform clipboard history manager written in C++.
+Copy anything — the manager quietly records it — then press a global
+hotkey anywhere on your system to search, browse, and paste from your
+history.
 
-## Features (v0.1)
+## Features
 
-- Monitors the clipboard in the background (polls every 500 ms)
-- Stores up to 50 history entries in memory
-- Interactive terminal UI: view history, clear it, quit cleanly
-- Cross-platform: **macOS**, **Windows**, **Linux**
+- Background daemon that polls the clipboard and keeps up to 50 recent entries
+- **Global hotkey popup** (default `Cmd/Ctrl+Shift+V`, configurable) showing your
+  history in a small window, paginated 10 entries per page
+- **Live search** as you type
+- Click or press Enter to paste an entry — it's promoted to the top of your
+  history and, on all three platforms, auto-typed into whatever app you were
+  using (no manual paste keystroke needed)
+- Click outside the popup, or press Escape, to dismiss it
+- Persists history to disk across restarts
+- Single-instance guard — starting a second daemon refuses to run and tells you
+- Cross-platform: **macOS**, **Windows**, **Linux** — same features, same
+  config file format, on all three
 
 ## Requirements
 
@@ -16,36 +26,26 @@ Copy anything — the manager quietly records it so you can retrieve it later.
 |----------|-----------|-------|
 | macOS | Xcode Command Line Tools (`xcode-select --install`) | — |
 | Windows | MSVC (Visual Studio) or MinGW | — |
-| Linux | GCC / Clang | `xclip` (`sudo apt install xclip`) |
+| Linux | GCC / Clang | `xclip`, `libx11-dev`, `libxfixes-dev`, `libxtst-dev`, `libgtk-3-dev`, `pkg-config` |
 
 All platforms need **CMake ≥ 3.16**.
 
-## Build & Install
+## Build & Install (CLI, all platforms)
 
 ```bash
 # 1. Clone
-git clone https://github.com/YOUR_USERNAME/clipboard-manager.git
+git clone https://github.com/DorAm1010/clipboard-manager.git
 cd clipboard-manager
 
 # 2. Configure
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
 # 3. Compile
-cmake --build build --parallel
+cmake --build build --config Release
 
 # 4. Install globally (makes `clipboard-manager` available system-wide)
 sudo cmake --install build          # macOS / Linux  → /usr/local/bin
 cmake --install build               # Windows (run as Administrator)
-```
-
-After installing, run from any terminal:
-```bash
-clipboard-manager
-```
-
-To uninstall, delete the binary:
-```bash
-sudo rm /usr/local/bin/clipboard-manager   # macOS / Linux
 ```
 
 ### Run without installing
@@ -57,54 +57,110 @@ build\Release\clipboard-manager.exe  # Windows
 
 ## Usage
 
-```
-╔══════════════════════════════════╗
-║      Clipboard Manager v0.1      ║
-╚══════════════════════════════════╝
-
-Commands (type and press Enter):
-  h  – show history
-  c  – clear history
-  q  – quit
+```bash
+clipboard-manager -d          # start the background daemon
+clipboard-manager -d --foreground  # same, but keep logs on this terminal (debugging)
+clipboard-manager -H          # print current history and exit
+clipboard-manager --kill      # stop the running daemon
+clipboard-manager             # (no daemon running) interactive terminal mode
 ```
 
-Copy any text in any app while the manager is running, then press `h` to see your history.
+Once the daemon is running, press the hotkey (default **Cmd+Shift+V** on macOS,
+**Ctrl+Shift+V** on Windows/Linux — "Cmd" maps to the Super/Windows key on
+those platforms) anywhere on your system to open the popup:
+
+- **Arrow keys** move the selection, **Enter** or a click pastes it
+- **Left/Right** flip pages
+- **"s"** jumps focus to the search box; type to filter live
+- **Escape**, or clicking outside the popup, dismisses it
+
+### Configuring the hotkey
+
+Edit `config.txt` in the app's data directory and add a line like:
+
+```
+hotkey=ctrl+alt+v
+```
+
+Supported modifiers: `cmd`/`command` (Super/Windows key on Windows/Linux),
+`ctrl`/`control`, `alt`/`option`, `shift`. Supported keys: `a`-`z`, `0`-`9`,
+`space`. Restart the daemon for changes to take effect.
+
+The data directory (also where `history.txt` and the config file live) is:
+
+| Platform | Location |
+|----------|----------|
+| macOS | `~/Library/Application Support/ClipboardManager/` |
+| Windows | `%APPDATA%\ClipboardManager\` |
+| Linux | `$XDG_DATA_HOME/clipboard-manager/` (falls back to `~/.local/share/clipboard-manager/`) |
+
+## macOS: building a distributable app
+
+The default build above produces a plain CLI binary. To build a real,
+double-clickable `Clipboard Manager.app` (and a `.dmg` to share it), configure
+with `-DBUILD_MACOS_APP_BUNDLE=ON` in a **separate** build directory (this
+flag changes the build output, so keep it out of your regular dev `build/`):
+
+```bash
+cmake -S . -B build-app -DCMAKE_BUILD_TYPE=Release -DBUILD_MACOS_APP_BUNDLE=ON
+cmake --build build-app --config Release
+
+# Produces build-app/Clipboard Manager.app
+open "build-app/Clipboard Manager.app"
+
+# Optional: package it into a .dmg with a drag-to-Applications layout
+cd build-app && cpack
+```
+
+Double-clicking the app (or anything launched with no arguments and no
+terminal attached) automatically starts it in daemon mode — no need to know
+about `-d`.
+
+### About the security warning on first launch
+
+This project isn't code-signed or notarized by Apple, which requires a paid
+[Apple Developer Program](https://developer.apple.com/programs/) membership
+($99/year). Without it, macOS's Gatekeeper will block the app the first time
+you open it, with a message like *"Clipboard Manager" cannot be opened
+because the developer cannot be verified*. This is expected for an unsigned,
+freely-distributed app — to run it anyway:
+
+1. **Right-click** (or Control-click) `Clipboard Manager.app` and choose
+   **Open**, then confirm in the dialog that appears (this offers an override
+   that a plain double-click doesn't) — **or**
+2. Go to **System Settings → Privacy & Security**, scroll down, and click
+   **Open Anyway** next to the blocked-app notice.
+
+You only need to do this once per download.
 
 ## Project Structure
 
 ```
 clipboard-manager/
 ├── src/
-│   ├── main.cpp              # Entry point, command loop
-│   ├── ClipboardManager.h    # Public API
-│   ├── ClipboardManager.cpp  # Polling loop & history management
+│   ├── main.cpp                  # Entry point, CLI parsing, daemon/interactive modes
+│   ├── ClipboardManager.h/.cpp    # Core history logic (cross-platform)
 │   └── platform/
-│       ├── clipboard_mac.mm  # macOS  – NSPasteboard (Objective-C++)
-│       ├── clipboard_win.cpp # Windows – Win32 OpenClipboard
-│       └── clipboard_linux.cpp # Linux – xclip via popen()
-├── .vscode/
-│   ├── tasks.json            # Ctrl+Shift+B → builds the project
-│   ├── launch.json           # F5 → debugs the project
-│   └── settings.json         # Editor & CMake preferences
+│       ├── clipboard_{mac,win,linux}.{mm,cpp}  # Reading/writing the OS clipboard
+│       ├── hotkey_{mac,win,linux}.{mm,cpp}     # Global hotkey registration + event loop
+│       ├── window_{mac,linux,win}.{mm,cpp}     # The popup window
+│       ├── service_{unix,win}.cpp              # Daemonizing, IPC, single-instance guard
+│       └── paths.{h,cpp}                       # Data dir / config file (cross-platform)
+├── packaging/macos/Info.plist.in # macOS .app bundle metadata template
+├── tests/                        # CTest unit tests
+├── docker/                       # Linux test/dev containers (see below)
 ├── CMakeLists.txt
 └── README.md
 ```
 
-## Recommended VS Code Extensions
+## Testing this project yourself
 
-- **C/C++** (`ms-vscode.cpptools`) — IntelliSense and debugging
-- **CMake Tools** (`ms-vscode.cmake-tools`) — CMake integration
-- **CodeLLDB** (`vadimchill.codelldb`) — native debugger (macOS/Linux)
-
-Install them from the Extensions panel (`Cmd+Shift+X`).
-
-## Roadmap
-
-- [ ] Persistent storage (save history to disk across restarts)  
-- [ ] Search / fuzzy-filter history  
-- [ ] System tray icon (macOS menu bar / Windows tray)  
-- [ ] De-duplicate consecutive identical copies  
-- [ ] Support images and rich content  
+- `ctest --test-dir build` runs the unit test suite (all platforms).
+- On Linux, `docker/Dockerfile.linux-gui` builds an interactive test desktop
+  (Xvfb + a VNC server) so you can actually see and use the popup without a
+  real Linux machine — see that file's header comment for usage.
+- `docker/Dockerfile.linux-test` is the headless, scripted equivalent used in
+  CI-style verification.
 
 ## Contributing
 

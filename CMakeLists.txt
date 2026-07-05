@@ -6,6 +6,14 @@ project(ClipboardManager VERSION 0.1.0 LANGUAGES CXX)
 # frontend (cc1objplus). Enable it only where it is actually used.
 if(APPLE)
     enable_language(OBJCXX)
+
+    # OFF by default so the everyday dev build (and every existing test/
+    # install workflow that expects a flat ./build/clipboard-manager binary)
+    # is completely unaffected. Turning this ON changes the SAME target's
+    # output into a real double-clickable ClipboardManager.app bundle,
+    # intended only for building a distributable release — see the
+    # `BUILD_MACOS_APP_BUNDLE`-guarded blocks below.
+    option(BUILD_MACOS_APP_BUNDLE "Package clipboard-manager as a macOS .app bundle for distribution, instead of a flat CLI binary" OFF)
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -115,6 +123,27 @@ add_executable(clipboard-manager src/main.cpp)
 target_link_libraries(clipboard-manager PRIVATE clipboard_core CLI11::CLI11)
 target_compile_options(clipboard-manager PRIVATE ${PROJECT_WARNINGS})
 
+if(APPLE AND BUILD_MACOS_APP_BUNDLE)
+    # Turns this same target's build output into ClipboardManager.app instead
+    # of a flat binary. LSUIElement in the Info.plist (see
+    # packaging/macos/Info.plist.in) hides it from the Dock/Cmd-Tab, matching
+    # the NSApplicationActivationPolicyAccessory policy hotkey_mac.mm already
+    # sets in code — this covers the same intent at the bundle-metadata level.
+    set_target_properties(clipboard-manager PROPERTIES
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/packaging/macos/Info.plist.in"
+        MACOSX_BUNDLE_BUNDLE_NAME "Clipboard Manager"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.doramrani.ClipboardManager"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        # Renames only this build output to "Clipboard Manager.app" (Finder/
+        # Applications-friendly) — does NOT rename the `clipboard-manager`
+        # CMake target itself, so the plain-binary build's lowercase, hyphenated
+        # CLI command name is completely unaffected.
+        OUTPUT_NAME "Clipboard Manager"
+    )
+endif()
+
 # ─── Install target ──────────────────────────────────────────────────────────
 # `cmake --install build` copies the compiled binary to the system PATH so the
 # user can run `clipboard-manager` from any directory in their terminal.
@@ -125,8 +154,29 @@ target_compile_options(clipboard-manager PRIVATE ${PROJECT_WARNINGS})
 #
 # Override the prefix at configure time:
 #   cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/your/path
-install(TARGETS clipboard-manager
-        RUNTIME DESTINATION bin)   # RUNTIME = executables (.exe on Windows)
+#
+# When BUILD_MACOS_APP_BUNDLE is ON, BUNDLE DESTINATION installs the whole
+# ClipboardManager.app directory instead (there is no flat binary to place
+# in bin/ in that configuration).
+if(APPLE AND BUILD_MACOS_APP_BUNDLE)
+    install(TARGETS clipboard-manager BUNDLE DESTINATION .)
+else()
+    install(TARGETS clipboard-manager
+            RUNTIME DESTINATION bin)   # RUNTIME = executables (.exe on Windows)
+endif()
+
+# ─── Distribution packaging (macOS .dmg) ─────────────────────────────────────
+# `cpack` (after building with -DBUILD_MACOS_APP_BUNDLE=ON) produces a .dmg
+# with the .app and a symlink to /Applications — the standard "drag to
+# install" experience — using CPack's built-in DragNDrop generator (no extra
+# tooling, no cost).
+if(APPLE AND BUILD_MACOS_APP_BUNDLE)
+    set(CPACK_GENERATOR "DragNDrop")
+    set(CPACK_PACKAGE_NAME "ClipboardManager")
+    set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+    set(CPACK_DMG_VOLUME_NAME "Clipboard Manager ${PROJECT_VERSION}")
+    include(CPack)
+endif()
 
 # ─── Tests ───────────────────────────────────────────────────────────────────
 # enable_testing() registers the suite with CTest; `ctest` (or the CI step)

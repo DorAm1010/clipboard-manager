@@ -529,6 +529,22 @@ int main(int argc, char *argv[])
     // Enforce parsing constraints rules cleanly
     CLI11_PARSE(app, argc, argv);
 
+#if defined(__APPLE__)
+    // A double-clicked .app bundle is launched with no arguments and no
+    // controlling terminal (stdin is not a tty) — auto-enable daemon mode in
+    // that case so the packaged app works without the user needing to know
+    // about -d. A plain no-argument invocation from a REAL terminal still
+    // gets the normal interactive CLI, since stdin IS a tty there. This
+    // can't regress existing terminal usage: previously, running with no
+    // args against a non-interactive stdin (e.g. piped/redirected input)
+    // just hit EOF immediately and exited — daemon mode is strictly more
+    // useful in that situation, not less.
+    if (!daemon_mode && !stop_mode && !history_mode && !isatty(fileno(stdin)))
+    {
+        daemon_mode = true;
+    }
+#endif
+
     // If --kill was requested, call stop and exit early
     if (stop_mode)
     {
