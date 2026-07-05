@@ -2,10 +2,10 @@
 #
 # start-gui-session.sh — entrypoint for Dockerfile.linux-gui.
 #
-# Boots a virtual desktop (Xvfb + openbox + xterm), starts a VNC server so a
-# human can connect and drive it, seeds a small config + history so the popup
-# isn't empty on first open, then runs the daemon in the foreground (so its
-# logs show up in `docker logs`).
+# Boots a virtual desktop (Xvfb + openbox + xterm), starts a VNC server AND a
+# noVNC (browser-based) front end so a human can connect and drive it, seeds
+# a small config + history so the popup isn't empty on first open, then runs
+# the daemon in the foreground (so its logs show up in `docker logs`).
 
 set -e
 
@@ -41,12 +41,27 @@ cat > "$HOME/.local/share/clipboard-manager/history.txt" <<'EOF'
 EOF
 
 echo "Starting VNC server on port 5900 (no password)..."
-x11vnc -display :99 -forever -shared -nopw -rfbport 5900 &
+# -rfbversion 3.8 forces the modern RFB handshake instead of falling back to
+# the legacy 3.3 negotiation some clients (notably macOS's native Screen
+# Sharing app) request by default — that legacy path is a known cause of
+# Screen Sharing hanging on "Connecting…" against x11vnc. noVNC (started
+# below) doesn't have this problem at all since it's an unrelated client
+# implementation, so it's the recommended connection method regardless.
+x11vnc -display :99 -forever -shared -nopw -rfbport 5900 -rfbversion 3.8 &
+
+echo "Starting noVNC (browser-based VNC client) on port 6080..."
+websockify --web=/usr/share/novnc 6080 localhost:5900 &
 
 echo ""
 echo "======================================================================"
-echo " Ready. Connect with any VNC client to port 5900, e.g. on macOS:"
+echo " Ready. Recommended: open this in any browser, no extra software:"
+echo "   open http://localhost:6080/vnc.html?autoconnect=true"
+echo ""
+echo " Alternative: a native VNC client on port 5900, e.g. macOS:"
 echo "   open vnc://localhost:5900"
+echo " (native Screen Sharing has a known compatibility hang with x11vnc on"
+echo " some setups — if it sticks on \"Connecting…\", use the noVNC link above"
+echo " instead rather than troubleshooting the native client.)"
 echo ""
 echo " Hotkey is Ctrl+Alt+V (not the project default Cmd+Shift+V — see"
 echo " this script's comment for why)."
