@@ -63,7 +63,13 @@ elseif(WIN32)
     # calls used throughout (CreateWindowExW, RegisterClassExW, etc.) —
     # without this, MAKEINTRESOURCE-based constants default to their ANSI
     # (char*) form and fail to compile against the *W functions.
-    target_compile_definitions(clipboard_core PUBLIC UNICODE _UNICODE)
+    #
+    # NOMINMAX prevents windows.h from defining max/min as preprocessor
+    # macros, which would otherwise mangle every std::max/std::min call in
+    # window_win.cpp into invalid syntax (MSVC error C2589) since the
+    # macro expansion happens before the compiler ever sees std::max as a
+    # qualified function name.
+    target_compile_definitions(clipboard_core PUBLIC UNICODE _UNICODE NOMINMAX)
 elseif(UNIX)
     # Requires libx11-dev, libxfixes-dev, libxtst-dev, libgtk-3-dev, and
     # pkg-config on Debian/Ubuntu.
