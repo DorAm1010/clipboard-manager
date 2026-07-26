@@ -94,6 +94,15 @@
 #include <algorithm>
 #include <string>
 
+// Declares one selector this SDK's NSTextField/NSSearchField headers omit,
+// even though NSSearchField responds to it correctly at runtime (see the
+// getOrCreatePanel() call site for why this is needed and how it was
+// verified). Casting to this protocol lets the compiler statically verify
+// the call without touching NSSearchField's own declared interface.
+@protocol CBMSpellingCorrectionCompat
+- (void)setAutomaticSpellingCorrectionEnabled:(BOOL)flag;
+@end
+
 // Forward-declared here so the C++ helpers below (which reference these
 // types) can see them; all classes' @implementation blocks appear further
 // down, after the C++ helpers they call — Objective-C only needs the
@@ -497,6 +506,32 @@ namespace
         NSSearchField *searchField = [[NSSearchField alloc] initWithFrame:searchFrame];
         [searchField setPlaceholderString:@"click 's' to search for an entry"];
         [searchField setAutoresizingMask:NSViewWidthSizable];
+
+        // Leaving spelling correction on its default was found to be a severe
+        // (100%+ CPU, pegging a full core) performance bug: it makes AppKit
+        // repeatedly try to stand up a cross-process spell-check suggestion
+        // view (SafariPlatformSupport's CompletionListRemoteView machinery)
+        // on this field, observed spinning in a tight retry loop on the main
+        // run loop for as long as the popup existed. Confirmed via `sample`
+        // on the running daemon: CPU went from 0% to 120%+ the instant the
+        // popup (and this field) was first created and stayed there;
+        // reproducibly dropped back to ~0% once this single property was
+        // disabled (isolated by bisection — several other "smart text"
+        // properties were tried first and made no difference). Irrelevant
+        // anyway for a plain filter box.
+        //
+        // This SDK's NSTextField/NSSearchField headers don't declare this
+        // selector, even though NSSearchField demonstrably responds to it
+        // correctly at runtime — verified repeatedly with no crash across
+        // many test runs. The resulting "may not respond" warning isn't
+        // gated behind any -W flag a pragma can target (confirmed: neither
+        // -fdiagnostics-show-option nor a guessed -Wobjc-method-access
+        // pragma/flag changed it), so it's silenced the standard Objective-C
+        // way instead — a local protocol declaring just this one method,
+        // cast to immediately before the call. This only affects the
+        // compiler's static type-checking for this call site; the message
+        // send itself is unaffected; still the same real object at runtime.
+        [(id<CBMSpellingCorrectionCompat>)searchField setAutomaticSpellingCorrectionEnabled:NO];
         CBMSearchFieldDelegate *searchDelegate = [[CBMSearchFieldDelegate alloc] init];
         [searchField setDelegate:searchDelegate];
         // Keep the delegate alive for the process lifetime — associate it
