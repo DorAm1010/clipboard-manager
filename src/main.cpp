@@ -558,6 +558,19 @@ int main(int argc, char *argv[])
     }
     if (daemon_mode)
     {
+        // Service::daemonize() re-executes this binary after forking (see its
+        // header comment for why). That second process arrives here with
+        // daemon_mode set all over again, but it is the SAME process the
+        // parent already recorded in the PID file and it is already detached
+        // — so it must skip both the duplicate-instance check (which would
+        // otherwise match its own PID and refuse to start) and daemonizing a
+        // second time, and go straight to running.
+        if (Service::isReExecutedDaemon())
+        {
+            runAsDaemon();
+            return 0;
+        }
+
         // Refuse to start a second daemon. Two daemons sharing the same
         // history file, hotkey registration, and PID file would corrupt all
         // three (see the commit message / retrospective for the concrete
@@ -577,7 +590,7 @@ int main(int argc, char *argv[])
                           "(Ctrl+C to stop; --kill will not find this process "
                           "since no PID file is written in this mode).\n";
         }
-        else if (Service::daemonize() != 0)
+        else if (Service::daemonize(argv) != 0)
         {
             std::cerr << "Failed to enter background mode.\n";
             return 1;

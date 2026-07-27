@@ -81,3 +81,52 @@ jobs:
                   pkill -TERM -f "build/clipboard-manager -d --foreground"
                   sleep 1
                   cat daemon_smoke.log
+
+            # The --foreground test above deliberately SKIPS Service::daemonize(),
+            # so it exercises none of the fork/setsid/re-exec path. That path is
+            # where a real bug lived (fork() without exec() left the daemon's
+            # dispatch/XPC state broken), so it needs its own coverage: start a
+            # genuinely detached daemon, confirm it survives the re-exec and is
+            # reachable over IPC, then stop it via --kill.
+            - name: Detached daemon smoke test (Linux, under Xvfb)
+              if: runner.os == 'Linux'
+              run: |
+                  # xvfb-run wraps the whole shell so the detached daemon still
+                  # has a DISPLAY to talk to after it re-execs.
+                  xvfb-run --auto-servernum bash -euo pipefail -c '
+                      ./build/clipboard-manager -d
+
+                      # Wait for the PID file the parent writes before exiting.
+                      pidfile="$HOME/.local/share/clipboard-manager/clipboard-manager.pid"
+                      for _ in $(seq 1 20); do
+                          [ -s "$pidfile" ] && break
+                          sleep 0.5
+                      done
+                      if [ ! -s "$pidfile" ]; then
+                          echo "No PID file written; daemon failed to detach."
+                          exit 1
+                      fi
+
+                      pid=$(cat "$pidfile")
+                      echo "daemon pid=$pid"
+
+                      # The PID must still be alive AFTER the re-exec. exec()
+                      # preserves the PID, so a mismatch here would mean the
+                      # re-exec died and left a stale PID file behind.
+                      if ! kill -0 "$pid" 2>/dev/null; then
+                          echo "Daemon PID $pid is not alive after re-exec."
+                          exit 1
+                      fi
+
+                      # Prove the re-executed process is actually functional,
+                      # not merely alive, by round-tripping a request over IPC.
+                      ./build/clipboard-manager --history
+
+                      ./build/clipboard-manager --kill
+                      sleep 1
+                      if kill -0 "$pid" 2>/dev/null; then
+                          echo "Daemon still running after --kill."
+                          exit 1
+                      fi
+                      echo "detached daemon start/re-exec/IPC/kill all OK"
+                  '

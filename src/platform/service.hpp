@@ -11,7 +11,27 @@ namespace Service
     const std::string PID_FILE_PATH = getDataDir() + "clipboard-manager.pid"; // For Windows, we will adapt this dynamically
     const std::string SOCKET_PATH = getSocketPath();
 
-    int daemonize();
+    /**
+     * @brief Detach into the background as a daemon.
+     *
+     * On Unix this forks, starts a new session, and then RE-EXECUTES this same
+     * binary — hence the argv passthrough. The re-exec is not optional
+     * bookkeeping: macOS's libdispatch/XPC (which AppKit is built on) are
+     * explicitly unsupported in a forked child that never calls exec(), and
+     * running the popup that way sent AppKit into an infinite
+     * launch-service-retry loop that pegged a full CPU core. exec() gives the
+     * daemon a clean process image and fixes it. See the implementation in
+     * service_unix.cpp for the full explanation.
+     *
+     * @param argv  The original argv, re-used verbatim for the exec. The
+     *              re-executed process is told not to daemonize again via an
+     *              environment marker, so it proceeds straight to running.
+     */
+    int daemonize(char *argv[]);
+
+    /// True when this process is the post-exec daemon (see daemonize()), i.e.
+    /// it must NOT try to daemonize a second time.
+    bool isReExecutedDaemon();
     int stop();
     void createHistoryRequestSocket(ClipboardManager &manager);
     void requestHistory();

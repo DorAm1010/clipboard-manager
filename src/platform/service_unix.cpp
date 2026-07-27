@@ -16,9 +16,15 @@
 #include <sys/un.h>
 #include <poll.h>
 #include <filesystem>
-#include <cstring>  // strlen
+#include <cstring>  // strlen, strerror
 #include <cstdio>   // std::perror, std::remove
-#include <cstdlib>  // EXIT_SUCCESS / EXIT_FAILURE
+#include <cstdlib>  // EXIT_SUCCESS / EXIT_FAILURE, getenv, setenv
+#include <cerrno>   // errno (re-exec failure reporting)
+#include <system_error>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h> // _NSGetExecutablePath (self path for the re-exec)
+#endif
 
 // MSG_NOSIGNAL prevents send() from raising SIGPIPE if the peer has closed the
 // connection. Linux defines it in <sys/socket.h> (included above), but macOS
@@ -58,7 +64,44 @@ long Service::isAlreadyRunning()
     return 0; // stale PID file — process no longer exists
 }
 
-int Service::daemonize()
+namespace
+{
+    // Environment marker set on the child immediately before it re-executes
+    // itself (see daemonize()). Its presence means "you are already detached —
+    // do not fork/setsid/redirect again, just run."
+    constexpr const char *kDaemonizedEnvVar = "CLIPBOARD_MANAGER_DAEMONIZED";
+
+    // Absolute path to this running executable, used for the re-exec.
+    // argv[0] is deliberately NOT used: it is whatever the caller typed, so it
+    // can be a bare name found via PATH ("clipboard-manager") or a relative
+    // path that no longer resolves after chdir("/") below.
+    std::string selfExecutablePath()
+    {
+#if defined(__APPLE__)
+        uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size); // first call: ask for the size
+        std::string buffer(size, '\0');
+        if (_NSGetExecutablePath(buffer.data(), &size) != 0)
+        {
+            return {};
+        }
+        buffer.resize(std::strlen(buffer.c_str()));
+        return buffer;
+#else
+        // Linux: the kernel exposes the running binary here.
+        std::error_code ec;
+        fs::path resolved = fs::read_symlink("/proc/self/exe", ec);
+        return ec ? std::string{} : resolved.string();
+#endif
+    }
+}
+
+bool Service::isReExecutedDaemon()
+{
+    return std::getenv(kDaemonizedEnvVar) != nullptr;
+}
+
+int Service::daemonize(char *argv[])
 {
     openlog("clipboard_manager_daemon", LOG_PID, LOG_DAEMON);
 
@@ -120,8 +163,47 @@ int Service::daemonize()
 
     syslog(LOG_INFO, "Daemon detached and securely bound to /dev/null.");
 
+    // 6. Re-execute ourselves.
+    //
+    // This is the important part, and it is not merely tidiness. A process
+    // that fork()s and then keeps running WITHOUT exec() is only allowed to
+    // call async-signal-safe functions; Apple's libdispatch (which XPC, and
+    // therefore all of AppKit, is built on) explicitly does not support it.
+    // In practice the daemon appeared to work — until the popup opened, at
+    // which point AppKit tried to spin up its completion-list view service
+    // over XPC, the launch failed against the forked child's broken dispatch/
+    // Mach state, viewServiceDidTerminateWithError: immediately retried, and
+    // the main run loop spun in that retry cycle forever, pegging a full CPU
+    // core for as long as the popup existed. Running the exact same binary in
+    // --foreground (no fork) never reproduced it; that contrast is what
+    // identified fork() as the cause.
+    //
+    // exec() replaces the process image with a freshly initialized one, so
+    // libdispatch/XPC start clean. Everything daemonization just set up
+    // survives exec by design: the PID (so the PID file written by the parent
+    // stays correct), the new session from setsid(), the umask, the working
+    // directory, and the /dev/null redirections on fds 0/1/2.
+    const std::string self = selfExecutablePath();
+    if (self.empty())
+    {
+        syslog(LOG_ERR, "Could not determine own executable path for re-exec.");
+        closelog();
+        return EXIT_FAILURE;
+    }
+
+    if (setenv(kDaemonizedEnvVar, "1", 1) != 0)
+    {
+        syslog(LOG_ERR, "Failed to set daemon marker before re-exec.");
+        closelog();
+        return EXIT_FAILURE;
+    }
+
+    execv(self.c_str(), argv);
+
+    // execv only returns on failure.
+    syslog(LOG_ERR, "Failed to re-exec daemon: %s", std::strerror(errno));
     closelog();
-    return EXIT_SUCCESS;
+    return EXIT_FAILURE;
 }
 
 int Service::stop()

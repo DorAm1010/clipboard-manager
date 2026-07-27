@@ -141,8 +141,18 @@ long Service::isAlreadyRunning()
     return stillRunning ? static_cast<long>(pid) : 0;
 }
 
-int Service::daemonize()
+bool Service::isReExecutedDaemon()
 {
+    // Windows never forks, so there is no re-exec step to guard against —
+    // see the Unix implementation for why that matters there.
+    return false;
+}
+
+int Service::daemonize(char *argv[])
+{
+    (void)argv; // only the Unix re-exec path needs argv
+
+
     // Detach from the parent console so the process keeps running without a
     // visible terminal window. FreeConsole() returns nonzero on success; we
     // ignore the result because a console may legitimately not be attached.
