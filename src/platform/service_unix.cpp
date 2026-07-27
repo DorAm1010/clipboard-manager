@@ -38,7 +38,7 @@ namespace fs = std::filesystem;
 
 long Service::isAlreadyRunning()
 {
-    std::ifstream pid_file(Service::PID_FILE_PATH);
+    std::ifstream pid_file(Service::pidFilePath());
     if (!pid_file.is_open())
     {
         return 0; // no PID file at all — nothing running
@@ -112,7 +112,7 @@ int Service::daemonize(char *argv[])
     if (pid > 0)
     {
         // --- Write the Child PID to file ---
-        std::ofstream pid_file(Service::PID_FILE_PATH);
+        std::ofstream pid_file(Service::pidFilePath());
         if (pid_file.is_open())
         {
             pid_file << pid; // Safely grabs the current execution PID
@@ -130,19 +130,17 @@ int Service::daemonize(char *argv[])
     if (setsid() < 0)
         return EXIT_FAILURE;
 
-    // 4. Set file-creation mask and working directory.
+    // 3. Set file-creation mask and working directory.
     //
     // umask(077) clears the group/other permission bits on every file the
-    // daemon subsequently creates (history file, PID file, socket), so they
-    // default to owner-only (0600 / 0700). The previous umask(0) made them
-    // world-readable/writable — a privacy hole given the history can contain
-    // passwords. We do NOT use umask(0): there is no file here that needs to be
-    // group- or world-accessible.
+    // daemon creates (history file, PID file, socket), making them owner-only
+    // (0600 / 0700). The history can contain passwords, and nothing here needs
+    // to be group- or world-accessible.
     umask(077);
     if (chdir("/") < 0)
         return EXIT_FAILURE;
 
-    // 5. Production-Grade File Descriptor Redirection
+    // 4. Redirect the standard streams to /dev/null.
     int dev_null = open("/dev/null", O_RDWR);
     if (dev_null == -1)
     {
@@ -163,25 +161,20 @@ int Service::daemonize(char *argv[])
 
     syslog(LOG_INFO, "Daemon detached and securely bound to /dev/null.");
 
-    // 6. Re-execute ourselves.
+    // 5. Re-execute ourselves.
     //
-    // This is the important part, and it is not merely tidiness. A process
-    // that fork()s and then keeps running WITHOUT exec() is only allowed to
-    // call async-signal-safe functions; Apple's libdispatch (which XPC, and
-    // therefore all of AppKit, is built on) explicitly does not support it.
-    // In practice the daemon appeared to work — until the popup opened, at
-    // which point AppKit tried to spin up its completion-list view service
-    // over XPC, the launch failed against the forked child's broken dispatch/
-    // Mach state, viewServiceDidTerminateWithError: immediately retried, and
-    // the main run loop spun in that retry cycle forever, pegging a full CPU
-    // core for as long as the popup existed. Running the exact same binary in
-    // --foreground (no fork) never reproduced it; that contrast is what
-    // identified fork() as the cause.
+    // Required, not cosmetic. A process that fork()s and keeps running without
+    // exec() may only call async-signal-safe functions: only the forking
+    // thread survives, so locks held by other threads stay locked forever and
+    // library state is left inconsistent. Apple's libdispatch — which XPC, and
+    // therefore all of AppKit, is built on — is explicitly not fork-safe, so
+    // the first AppKit operation needing an XPC service fails and retries
+    // without bound.
     //
-    // exec() replaces the process image with a freshly initialized one, so
-    // libdispatch/XPC start clean. Everything daemonization just set up
+    // exec() replaces the process image with a freshly initialised one, so
+    // libdispatch and XPC start clean. Everything daemonization just set up
     // survives exec by design: the PID (so the PID file written by the parent
-    // stays correct), the new session from setsid(), the umask, the working
+    // stays correct), the session from setsid(), the umask, the working
     // directory, and the /dev/null redirections on fds 0/1/2.
     const std::string self = selfExecutablePath();
     if (self.empty())
@@ -208,7 +201,7 @@ int Service::daemonize(char *argv[])
 
 int Service::stop()
 {
-    std::ifstream pid_file(Service::PID_FILE_PATH);
+    std::ifstream pid_file(Service::pidFilePath());
     if (!pid_file.is_open())
     {
         std::cerr << "Error: Daemon does not appear to be running (No PID file found).\n";
@@ -225,15 +218,15 @@ int Service::stop()
     if (kill(pid, SIGTERM) == 0)
     {
         std::cout << "Stop signal sent successfully.\n";
-        std::remove(Service::PID_FILE_PATH.c_str());  // Clean up PID file
-        std::remove(Service::SOCKET_PATH.c_str());    // Clean up stale socket file
+        std::remove(Service::pidFilePath().c_str());  // Clean up PID file
+        std::remove(Service::socketPath().c_str());    // Clean up stale socket file
         return EXIT_SUCCESS;
     }
     else
     {
         std::cerr << "Failed to terminate process. It might have already exited.\n";
-        std::remove(Service::PID_FILE_PATH.c_str());
-        std::remove(Service::SOCKET_PATH.c_str());
+        std::remove(Service::pidFilePath().c_str());
+        std::remove(Service::socketPath().c_str());
         return EXIT_FAILURE;
     }
 }
@@ -242,9 +235,9 @@ void Service::createHistoryRequestSocket(ClipboardManager &manager)
 {
     // 1. Clean up any stale socket files from a previous crashed run.
     // In production, failing to do this causes the bind() call to fail.
-    if (fs::exists(Service::SOCKET_PATH))
+    if (fs::exists(Service::socketPath()))
     {
-        fs::remove(Service::SOCKET_PATH);
+        fs::remove(Service::socketPath());
     }
 
     // 2. Create the socket file descriptor
@@ -261,13 +254,13 @@ void Service::createHistoryRequestSocket(ClipboardManager &manager)
     addr.sun_family = AF_UNIX;
 
     // Ensure the path fits within the operating system limits (usually 108 bytes)
-    if (Service::SOCKET_PATH.length() >= sizeof(addr.sun_path))
+    if (Service::socketPath().length() >= sizeof(addr.sun_path))
     {
         std::cerr << "Socket path is too long.\n";
         close(server_fd);
         return;
     }
-    std::strncpy(addr.sun_path, Service::SOCKET_PATH.data(), sizeof(addr.sun_path) - 1);
+    std::strncpy(addr.sun_path, Service::socketPath().data(), sizeof(addr.sun_path) - 1);
 
     // 4. Bind the socket to the filesystem path
     if (bind(server_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == -1)
@@ -284,7 +277,7 @@ void Service::createHistoryRequestSocket(ClipboardManager &manager)
     // but setting them is harmless and documents intent; the data dir is also
     // already 0700, which blocks traversal there.) Best-effort: a failure here
     // should not take the daemon down, but do log it.
-    if (chmod(Service::SOCKET_PATH.c_str(), S_IRUSR | S_IWUSR) == -1)
+    if (chmod(Service::socketPath().c_str(), S_IRUSR | S_IWUSR) == -1)
     {
         std::perror("Warning: failed to chmod socket to 0600");
     }
@@ -355,7 +348,7 @@ void Service::createHistoryRequestSocket(ClipboardManager &manager)
 
     // Clean up
     close(server_fd);
-    fs::remove(Service::SOCKET_PATH);
+    fs::remove(Service::socketPath());
 }
 
 void Service::requestHistory()
@@ -369,7 +362,7 @@ void Service::requestHistory()
 
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
-    std::strncpy(addr.sun_path, Service::SOCKET_PATH.data(), sizeof(addr.sun_path) - 1);
+    std::strncpy(addr.sun_path, Service::socketPath().data(), sizeof(addr.sun_path) - 1);
 
     if (connect(sock, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == -1)
     {

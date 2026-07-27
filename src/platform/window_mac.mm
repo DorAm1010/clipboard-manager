@@ -5,17 +5,15 @@
  * Compiled only on macOS (added to CORE_SOURCES only under `if(APPLE)` in
  * CMakeLists.txt).
  *
- * STEP 6 SCOPE: a search field at the top of the popup, filtering live as you
- * type (via ClipboardManager::search() — case-insensitive substring match).
+ * A search field at the top of the popup filters live as you type, via
+ * ClipboardManager::search() (case-insensitive substring match).
  *
  * The TABLE, not the search field, is the default focus target when the
- * popup opens — arrows/Enter/click all work directly on it immediately, the
- * same as before there was a search field at all. Pressing "s" (no
- * modifiers, checked by actual character so it works across keyboard
- * layouts) while the table has focus switches focus to the search field to
- * start a query; its placeholder text ("click 's' to search for an entry")
- * hints at this. Once the search field itself has focus, "s" is just a
- * normal character like any other.
+ * popup opens, so arrows/Enter/click work on it immediately. Pressing "s"
+ * (no modifiers, checked by actual character so it works across keyboard
+ * layouts) while the table has focus moves focus to the search field; its
+ * placeholder text ("click 's' to search for an entry") hints at this. Once
+ * the search field has focus, "s" is an ordinary character.
  *
  * Even with the search field focused, Up/Down (move selection), Return
  * (paste selected), and Escape (dismiss) still work exactly as when the
@@ -33,13 +31,12 @@
  * cursor movement. Both the search field and the current page reset on every
  * fresh open, so you never reopen the popup and see a stale query or page.
  *
- * Row activation is now content-based (activateRow/pasteEntryByContent), not
- * index-based: search results have no direct position in the full history,
- * so both the paginated view and the search view populate a parallel
- * "rawContents" array the table's click/Enter handler looks up by row and
- * hands to ClipboardManager::pasteEntryByContent(). This also incidentally
- * removes the earlier "stale index" race noted in Steps 4/5 — a row now
- * always maps to "the entry with this exact text," which stays correct even
+ * Row activation is content-based (activateRow/pasteEntryByContent) rather
+ * than index-based, because search results have no direct position in the
+ * full history. Both the paginated and search views populate a parallel
+ * "rawContents" array that the table's click/Enter handler looks up by row
+ * and hands to ClipboardManager::pasteEntryByContent(). A row therefore
+ * always maps to "the entry with this exact text", which stays correct even
  * if the background poller changes history while the popup is open.
  *
  * Selecting a row copies that entry to the system clipboard, promotes it to
@@ -120,10 +117,10 @@ namespace
     // hotkey_mac.mm — is required here too).
     ClipboardManager *g_manager = nullptr;
 
-    // Entries shown per page, and which page (0-based) is currently displayed.
-    // Matches the project's agreed pagination spec: 10/page, 5 pages, 50 max
-    // (the 50 cap comes from ClipboardManager(50, 500) in main.cpp). Only
-    // meaningful when g_searchQuery is empty — see refreshHistory().
+    // Entries shown per page, and which page (0-based) is currently
+    // displayed: 10 per page, 5 pages, 50 entries max (the cap comes from
+    // ClipboardManager(50, 500) in main.cpp). Only meaningful when
+    // g_searchQuery is empty — see refreshHistory().
     constexpr size_t kPageSize = 10;
     size_t g_currentPage = 0;
 

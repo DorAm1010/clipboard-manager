@@ -100,8 +100,8 @@ namespace
     ClipboardManager *g_manager = nullptr;
 
     // Entries shown per page, and which page (0-based) is currently
-    // displayed. Matches the project's agreed pagination spec: 10/page, 5
-    // pages, 50 max. Only meaningful when g_searchQuery is empty.
+    // displayed: 10 per page, 5 pages, 50 entries max. Only meaningful when
+    // g_searchQuery is empty.
     constexpr size_t kPageSize = 10;
     size_t g_currentPage = 0;
 

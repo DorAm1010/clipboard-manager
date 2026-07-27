@@ -3,8 +3,8 @@
 #include "ansi.h"
 #include "platform/service.hpp"
 
-// Global hotkey listener for the popup window, implemented on all three
-// platforms now (hotkey_mac.mm, hotkey_linux.cpp, hotkey_win.cpp).
+// Global hotkey listener for the popup window (hotkey_mac.mm,
+// hotkey_linux.cpp, hotkey_win.cpp).
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 #include "platform/hotkey.h"
 #endif
@@ -51,17 +51,15 @@ static ClipboardManager *g_manager = nullptr;
  *      breaks and the program shuts down just as if the user had typed `q`.
  *   3. (macOS/Linux daemon mode only) Unblock the hotkey run loop —
  *      Hotkey::runEventLoop() parks the main thread pumping platform events
- *      (CFRunLoopRun() on macOS, a select()-based X11 loop on Linux); without
- *      this call that loop would never notice the shutdown and the daemon
- *      would hang exactly like the start/stop race fixed earlier in this
- *      project.
+ *      (CFRunLoopRun() on macOS, a select()-based X11 loop on Linux, a
+ *      message loop on Windows); without this call that loop would never
+ *      notice the shutdown and the daemon would hang.
  *
  * In daemon mode stdin is already redirected to /dev/null, so closing it is
  * harmless there.
  *
- * Note: close() is async-signal-safe. (The std::cout below technically is not,
- * but the original handler already used it; for this learning project that is
- * an acceptable simplification.)
+ * Note: close() is async-signal-safe; the std::cout below is not. This is an
+ * accepted simplification for a single-user tool.
  *
  * @param signum  The signal number delivered by the OS (unused; we handle
  *                SIGINT and SIGTERM identically).
@@ -191,10 +189,11 @@ std::string truncate(const std::string &s, size_t maxLen = 72)
 
 // ─── Table rendering helpers ───────────────────────────────────────────────────
 //
-// These build a box-drawn table using only the standard library — no third-party
-// dependency. Note: padding is computed on byte length, so columns may misalign
-// slightly for content with multi-byte UTF-8 characters (accents, emoji, the ⏎
-// marker). For mostly-ASCII clipboard text this looks clean.
+// These build a box-drawn table using only the standard library — no
+// third-party dependency. Padding is measured in UTF-8 code points (see
+// displayWidth), so accented characters and the ⏎ marker align correctly;
+// true double-width glyphs (CJK, emoji) are still counted as width 1 and can
+// misalign.
 
 namespace
 {
@@ -533,12 +532,8 @@ int main(int argc, char *argv[])
     // A double-clicked .app bundle is launched with no arguments and no
     // controlling terminal (stdin is not a tty) — auto-enable daemon mode in
     // that case so the packaged app works without the user needing to know
-    // about -d. A plain no-argument invocation from a REAL terminal still
-    // gets the normal interactive CLI, since stdin IS a tty there. This
-    // can't regress existing terminal usage: previously, running with no
-    // args against a non-interactive stdin (e.g. piped/redirected input)
-    // just hit EOF immediately and exited — daemon mode is strictly more
-    // useful in that situation, not less.
+    // about -d. A plain no-argument invocation from a real terminal still
+    // gets the interactive CLI, since stdin is a tty there.
     if (!daemon_mode && !stop_mode && !history_mode && !isatty(fileno(stdin)))
     {
         daemon_mode = true;
@@ -571,12 +566,10 @@ int main(int argc, char *argv[])
             return 0;
         }
 
-        // Refuse to start a second daemon. Two daemons sharing the same
-        // history file, hotkey registration, and PID file would corrupt all
-        // three (see the commit message / retrospective for the concrete
-        // failure modes). Checked unconditionally, including --foreground —
-        // that flag is a debugging convenience, not an exemption from the
-        // problems a second daemon would actually cause.
+        // Refuse to start a second daemon: two would share, and corrupt, the
+        // same history file, hotkey registration and PID file. Checked
+        // unconditionally including --foreground, which is a debugging
+        // convenience rather than an exemption.
         if (long existingPid = Service::isAlreadyRunning())
         {
             std::cerr << "clipboard-manager is already running (PID " << existingPid

@@ -213,22 +213,18 @@ std::vector<ClipboardEntry> ClipboardManager::search(const std::string &keyword)
 
 void ClipboardManager::start()
 {
-    // NOTE: we deliberately do NOT set m_running = true here. It is initialised
-    // to true at construction and only stop() ever writes it (to false). See the
-    // m_running declaration in the header for why — setting it here races with a
-    // fast stop() and can hang the poll loop forever.
+    // m_running is deliberately NOT set here. It is initialised true at
+    // construction and only stop() ever writes it; see its declaration in the
+    // header. Writing it here races with a fast stop() and can hang the loop.
 
-    // Seed m_lastSeen with whatever is already on the clipboard so that
-    // pre-existing content is treated as "already seen" and is NOT captured
-    // as a new entry. The manager only records copies made after it starts
-    // watching.
+    // Seed m_lastSeen with whatever is already on the clipboard so
+    // pre-existing content counts as "already seen" and is not captured as a
+    // new entry. Only copies made after the manager starts are recorded.
     //
-    // In practice nothing else can race this — the GUI/paste path only
-    // becomes reachable once the daemon has fully started and a user has
-    // pressed the hotkey, both far later than this line — but m_lastSeen is
-    // guarded everywhere else, so it's guarded here too rather than leaving
-    // one asymmetric, "probably fine" unlocked access for a future reader (or
-    // reviewer) to puzzle over.
+    // Nothing can realistically race this line (the GUI/paste path is not
+    // reachable until the daemon is fully started), but m_lastSeen is guarded
+    // everywhere else and is guarded here too rather than leaving one
+    // asymmetric unlocked access.
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_lastSeen = readClipboard();
@@ -249,20 +245,16 @@ void ClipboardManager::start()
         {
             std::lock_guard<std::mutex> lock(m_mutex);
 
-            // The read MUST happen inside the same critical section as the
-            // compare-and-update below. This used to read the clipboard
-            // outside the lock (to avoid blocking pasteEntry()/history() etc.
-            // during a slow platform call), but that left a race: pasteEntry()
-            // writes the clipboard AND updates m_lastSeen under this same lock,
-            // so if the poller's read landed before that update and its lock
-            // acquisition landed after, it would overwrite pasteEntry()'s fresh
-            // m_lastSeen with a stale pre-paste value — and could then
-            // re-capture/re-promote whatever was on the clipboard before the
-            // paste, corrupting the MRU order. Reading here, atomically with
-            // the update, closes that race entirely. The cost is that a slow
-            // read (only a real concern for the Linux xclip-subprocess path,
-            // bounded to ~2s by its own timeout wrapper) can briefly delay
-            // other manager calls — an acceptable trade for correctness.
+            // The read MUST stay inside the same critical section as the
+            // compare-and-update below, so that read + compare + update is
+            // atomic with respect to pasteEntry(), which writes the clipboard
+            // and updates m_lastSeen under this same lock. Reading outside the
+            // lock lets a stale pre-paste value overwrite a fresh m_lastSeen
+            // and corrupts MRU order.
+            //
+            // The cost is that a slow platform read can briefly delay other
+            // manager calls — a concern only on the Linux xclip subprocess
+            // path, which is bounded by its own ~2s timeout.
             std::string current = readClipboard();
 
             // No change since last poll → nothing to do this round.

@@ -1,0 +1,310 @@
+# Engineering Notes
+
+Background material that does not belong in source comments: bugs that were
+hit and fixed, options that were considered and rejected, and constraints
+discovered the hard way. Source files document *what the code does now*; this
+file records *how it got there and why*.
+
+Nothing here is required to read the code. It exists so a decision is never
+re-litigated from scratch, and so a fixed bug is not accidentally reintroduced.
+
+---
+
+## Core (`ClipboardManager`)
+
+### Start/stop race could hang shutdown permanently
+
+`start()` used to begin with `m_running.store(true)`. If a caller invoked
+`stop()` (which stores `false`) *before* the freshly spawned polling thread
+reached that store, the `store(true)` clobbered the `stop()`, the poll loop
+never exited, and `join()` blocked forever.
+
+**Fix:** `stop()` is the single writer. `m_running` is initialised `true` at
+construction and `start()` never writes it.
+
+**Consequence:** restart-after-stop is unsupported. That was already the
+documented contract.
+
+**Covered by:** `tests/race_regression_test.cpp`, which hammers the
+launch-then-immediately-stop sequence 300 times. The original bug reproduced
+roughly 1-in-3, so a surviving regression is virtually certain to hang, and
+CTest's per-test `TIMEOUT` turns that hang into a failure. This is a
+stress/timing test, not a proof — a ThreadSanitizer build would catch it
+deterministically and would be a worthwhile addition.
+
+### Clipboard read outside the lock corrupted MRU order
+
+The poll loop used to call `readClipboard()` *outside* the mutex, to avoid
+holding it during a slow platform call. That left a race with `pasteEntry()`,
+which writes the clipboard and updates `m_lastSeen` under the same lock: if
+the poller's read landed before that update but its lock acquisition landed
+after, it overwrote the fresh `m_lastSeen` with a stale pre-paste value, then
+re-captured and re-promoted the pre-paste clipboard content — visibly
+corrupting MRU order.
+
+**Fix:** the read happens inside the same critical section as the
+compare-and-update, making read + compare + update atomic.
+
+**Trade-off accepted:** a slow read can briefly delay other manager calls.
+Only really a concern on the Linux `xclip` subprocess path, which is bounded
+by its own ~2s timeout wrapper. Correctness wins.
+
+### Index-based paste had a stale-index race
+
+Activating a row by *position* could act on the wrong entry if the background
+poller mutated history between the UI rendering a snapshot and the user
+clicking. Search results made this worse: they have no stable position in the
+full history at all.
+
+**Fix:** `pasteEntryByContent()` looks the entry up by its exact text. Both
+the paginated and search views carry a parallel array of raw contents, so a
+row always maps to "the entry with this text". Uniqueness is guaranteed by the
+poll loop's dedup (a repeat copy promotes the existing entry rather than
+inserting a duplicate).
+
+### `copyCount` was removed
+
+It existed only to render an `(xN)` suffix and a CLI column. MRU ordering
+already conveys recency, so it was cost without benefit.
+
+**Breaking change:** the on-disk format went from `TIMESTAMP|content|count` to
+`TIMESTAMP|content`, and parsing changed from splitting on first-and-last `|`
+to splitting on the first only. A history file written by an older build will
+have its trailing `|N` absorbed into the content on load. No migration was
+written — pre-release, single known user, cosmetic one-time effect.
+
+---
+
+## macOS
+
+### `fork()` without `exec()` pegged a full CPU core
+
+The worst bug in the project. Symptom: the daemon burned >100% CPU whenever
+the popup was open. `sample` showed the main run loop stuck in an infinite XPC
+retry cycle — `SPCompletionListRemoteViewController` requests the
+completion-list view service, the service terminates with an error,
+`viewServiceDidTerminateWithError:` immediately re-requests it, forever.
+
+**Actual cause:** `daemonize()` called `fork()` and then kept running without
+ever calling `exec()`. A forked child that never execs may only call
+async-signal-safe functions — only the forking thread survives, so locks held
+by other threads stay locked forever and library state is left inconsistent.
+Apple's libdispatch (which XPC, and therefore all of AppKit, is built on) is
+explicitly not fork-safe. Everything worked until AppKit first needed an XPC
+service, which then failed against the broken state and retried in a loop.
+
+**Fix:** `daemonize()` re-executes the binary after fork/setsid/redirect.
+`exec()` replaces the process image, so libdispatch and XPC initialise clean.
+PID, session, working directory, umask and the `/dev/null` fd redirections all
+survive `exec()` by design, so the PID file written by the parent stays valid.
+An environment marker tells the re-executed process to skip both daemonizing
+again and the duplicate-instance check (which would otherwise match its own
+PID file and refuse to start).
+
+**How it was isolated:** identical binary, identical popup — `-d` (forks) spun
+at ~124%, `-d --foreground` (does not fork) sat at 0.0%. That contrast pinned
+`fork()` as the only variable.
+
+**Two earlier attempts were wrong**, both chasing the symptom:
+
+1. Disabling `automaticTextCompletionEnabled` on the search field. No effect.
+2. Sending `setAutomaticSpellingCorrectionEnabled:` to the search field.
+   **Actively harmful.** `NSSearchField` does not implement that selector (it
+   is `NSTextView`-only); the resulting `NSInvalidArgumentException` was
+   swallowed by AppKit mid-panel-construction, so the popup silently stopped
+   being created at all. CPU read 0% — not because anything was fixed, but
+   because the window no longer existed. The compiler warned
+   ("may not respond to"); the warning was overridden with a protocol cast.
+
+**Lesson:** when a fix is validated only against the symptom (CPU), confirm
+the feature still works (the window still opens). Both bad attempts would have
+been caught immediately by that one extra check. `respondsToSelector:` is the
+cheap way to verify a selector exists before forcing it past the compiler.
+
+### `NSApplication` is required for global hotkey delivery
+
+`RegisterEventHotKey` returning `noErr` only means the Carbon Event Manager
+accepted the registration *in this process*. System-wide key routing goes
+through the WindowServer, which only talks to processes with a real GUI
+connection — which a bare CLI binary does not have.
+
+**Fix:** create an `NSApplication` and set activation policy to
+`NSApplicationActivationPolicyAccessory` — no Dock icon, no menu bar, but a
+full WindowServer connection. This is what menu-bar utilities (Alfred,
+Rectangle) do.
+
+### Carbon `RegisterEventHotKey` over the `NSEvent` global monitor
+
+`RegisterEventHotKey` needs no permission and works immediately.
+`addGlobalMonitorForEventsMatchingMask` requires Accessibility/Input
+Monitoring, a heavy first-run prompt for a background daemon with no UI to
+explain itself. Carbon is largely deprecated, but this call has no replacement
+and remains the standard mechanism (MASShortcut, HotKey wrap the same call).
+
+### `requestStop()` must not touch AppKit
+
+Signals can interrupt `malloc` or the Objective-C runtime at arbitrary points,
+so calling `[NSApp stop:]` from a signal handler's context is unsafe.
+`requestStop()` only performs an atomic flag write; a `CFRunLoopTimer` polls
+that flag and does the AppKit work during normal main-run-loop execution.
+
+### Auto-paste needs Accessibility, the hotkey does not
+
+Injecting a keystroke another app receives as if typed is more sensitive than
+registering to receive our own hotkey, so macOS gates it behind Accessibility.
+Without permission the code degrades to clipboard-only (the entry is still
+written; only the synthesized Cmd+V is skipped).
+
+---
+
+## Linux
+
+### GTK3 instead of raw Xlib
+
+Unlike Cocoa and Win32, Xlib provides no widgets at all — no list, no text
+field, no scrollbar, not even anti-aliased text. Matching the macOS/Windows
+"native, no new dependency" approach would have meant hand-rolling a widget
+toolkit. GTK3 is effectively a system library on most Linux desktops and is
+what native apps there use. Approved as a deliberate exception.
+
+### `gtk_init_check()`, never `gtk_init()`
+
+`gtk_init()` aborts the process if it cannot open a display. That would break
+the graceful degradation the daemon already provides on headless/Wayland
+systems. `gtk_init_check()` returns false instead, leaving the hotkey grab and
+daemon fully functional with only the popup disabled.
+
+### `XGrabKey` matches modifiers exactly
+
+A grab registered for `Mod4Mask` alone silently stops firing when NumLock or
+CapsLock is on, because the server reports those as extra modifier bits. The
+combination must be grabbed once per lock-state permutation.
+
+### Keyboard focus must target the row, not the list
+
+`gtk_widget_grab_focus()` on the `GtkListBox` container does not reliably move
+focus off whatever GTK's focus-on-map chose (typically the search entry). The
+`GtkListBoxRow` is the focusable unit and must be targeted directly.
+
+This produced two visible bugs: the popup opened with the search box focused
+instead of the list, and the "s" shortcut then leaked into the search box as a
+typed character. A related case was fixed pre-emptively: page changes rebuild
+all row widgets, which silently drops focus unless it is re-established.
+
+### Wayland
+
+Wayland deliberately prevents arbitrary clients from grabbing global keys, and
+`XTestFakeKeyEvent` only reaches X11/XWayland clients. The supported path is a
+compositor-level custom shortcut that invokes the binary. Not a bug to
+engineer around — no portable API exists.
+
+---
+
+## Windows
+
+### Loopback TCP instead of `AF_UNIX`
+
+Windows does support `AF_UNIX`, and it was used originally. But the socket
+file is a reparse point that cannot be deleted from user space once orphaned —
+and `--kill` uses `TerminateProcess`, which orphans it every time. Every
+subsequent start then failed to `bind()` with `WSAEINVAL`, permanently
+breaking `--history` until reboot.
+
+Loopback TCP has no on-disk artifact; the OS frees the port on process death.
+The cost is that any local process could connect, so the daemon writes a
+random token alongside the port and serves only clients presenting it.
+
+**Explicit scope boundary:** this does not defend against another process
+running as the *same* user, which could read the port file. That is accepted —
+such a process can already call `GetClipboardData()` directly or read
+`history.txt`, both with the same unenforced permissions. Hardening only the
+smallest, most ephemeral artifact while leaving the persistent one exposed
+would not be a coherent posture.
+
+### `NOMINMAX`
+
+`windows.h` defines `max`/`min` as macros, which mangle every `std::max` /
+`std::min` call into invalid syntax (MSVC error C2589). Defined project-wide
+for the Windows target.
+
+Notably this did **not** reproduce under local mingw-w64 cross-compilation —
+MinGW's headers behave differently. Cross-compiling locally is a useful smoke
+test but is not a substitute for the real MSVC build in CI.
+
+### `UNICODE` / `_UNICODE`
+
+Without them, `MAKEINTRESOURCE`-based constants such as `IDC_ARROW` resolve to
+their ANSI form and fail to compile against the explicitly `W`-suffixed APIs
+used throughout.
+
+---
+
+## Testing and CI
+
+### `assert()` is compiled out in Release
+
+`CMAKE_BUILD_TYPE=Release` defines `NDEBUG`, which strips `assert()` — and
+Release is exactly what CI builds. An assert-based test would silently pass no
+matter what. Tests use explicit `check()` calls that always run.
+
+### Hardcoded `/tmp` broke Windows CI
+
+`/tmp` does not exist on the Windows runner's drive, so the seed file was
+never written, the `ofstream` failure went unchecked, and all five assertions
+cascaded from one root cause. Now uses
+`std::filesystem::temp_directory_path()`.
+
+### Fixed sleeps flake on shared runners
+
+A 2-second wait for the daemon to log "Registered" failed twice on CI while
+the daemon was still starting normally (confirmed by the orphan-process
+cleanup log showing it alive at job end). A cold Xvfb/GTK start — xkbcomp
+compiling the keymap, GTK scanning icon themes and fontconfig — can exceed it.
+Replaced with polling up to a generous ceiling.
+
+### `kill -0` reports zombies as alive
+
+A process that has exited but not been reaped is a zombie, and `kill -0`
+succeeds on it. The daemon-shutdown check has to inspect process *state* and
+treat `Z` (and a vanished `/proc` entry) as exited.
+
+This surfaced in Docker, where PID 1 is a plain shell that does not reap
+orphans. Under a normal init — or `docker run --init` — the process is reaped
+properly. Clean shutdown takes ~1.5s, because the IPC accept loop waits on a
+1-second `poll()` timeout before re-checking the stop flag.
+
+### `--history` exits 0 even when it fails
+
+It reports "Failed to connect to daemon socket" on stdout but still returns 0,
+so exit status proves nothing. Any check must inspect the output. The socket
+is bound on a background thread and is not ready the instant the PID file
+appears, so a retry loop is required.
+
+### `--foreground` skips `daemonize()` entirely
+
+The original Linux smoke test only ran `--foreground`, so it exercised none of
+the fork/setsid/re-exec path — it could never have caught the CPU bug above.
+A separate job now starts a genuinely detached daemon and asserts it survives
+the re-exec, answers over IPC, and stops cleanly.
+
+---
+
+## Local development
+
+### Docker bind mounts from macOS `/tmp`
+
+`/tmp` is not shared into Docker Desktop by default, so `-v /tmp/x.sh:/x.sh`
+silently yields a missing/empty file and the container hangs or no-ops. Use
+`docker cp` into a running container instead.
+
+### Automated GUI testing on macOS vs Linux
+
+Linux is fully automatable: Xvfb plus `xdotool` can synthesize real input, so
+the popup can be driven and screenshotted end to end. `docker/` contains both
+a headless test image and a VNC image for manual inspection.
+
+macOS is not comparably automatable here. `osascript`-synthesized keystrokes
+make System Events frontmost, which triggers click-outside-dismiss and closes
+the popup before it can be measured — and a non-activating panel opened that
+way never becomes key, which is precisely the state the CPU bug required.
+Reproducing it needed a real human keypress.

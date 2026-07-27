@@ -149,9 +149,15 @@ clipboard-manager/
 ├── packaging/macos/Info.plist.in # macOS .app bundle metadata template
 ├── tests/                        # CTest unit tests
 ├── docker/                       # Linux test/dev containers (see below)
+├── docs/ENGINEERING_NOTES.md     # Bugs hit, options rejected, constraints found
 ├── CMakeLists.txt
 └── README.md
 ```
+
+Source comments describe what the code does today. `docs/ENGINEERING_NOTES.md`
+keeps the history — bugs that were fixed, alternatives that were rejected, and
+platform constraints discovered along the way — so that context is available
+without cluttering the code.
 
 ## Testing this project yourself
 

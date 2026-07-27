@@ -5,48 +5,35 @@
  * Compiled only on macOS (this file is only added to CORE_SOURCES under
  * `if(APPLE)` in CMakeLists.txt).
  *
- * Why Carbon's RegisterEventHotKey and not the more "modern" NSEvent global
- * monitor (addGlobalMonitorForEventsMatchingMask)?
- *   RegisterEventHotKey requires NO special permission — it works the moment
- *   the process starts. The NSEvent global-monitor approach requires the user
- *   to grant this app Accessibility (or Input Monitoring) permission in System
- *   Settings first, which is a much heavier first-run experience for a
- *   background daemon with no visible UI to explain why it needs that. Carbon
- *   is technically part of the legacy (mostly deprecated) Carbon framework,
- *   but RegisterEventHotKey specifically has no replacement and is still the
- *   standard mechanism every macOS hotkey utility uses for exactly this
- *   permission-free reason (e.g. the open-source MASShortcut/HotKey libraries
- *   wrap this same call).
+ * Carbon's RegisterEventHotKey is used rather than the NSEvent global monitor
+ * because it requires no permission: it works the moment the process starts,
+ * whereas addGlobalMonitorForEventsMatchingMask requires Accessibility. This
+ * call has no modern replacement and remains the standard mechanism for
+ * global hotkeys on macOS.
  *
- * Why NSApplication is required (this was a real bug in the first version of
- * this file — leaving the note since it's a well-known, easy-to-miss trap):
- *   RegisterEventHotKey succeeding (OSStatus noErr) only means the Carbon
- *   Event Manager accepted the registration IN THIS PROCESS. The actual
- *   system-wide key routing goes through the WindowServer, which only talks to
- *   processes that have established a real GUI connection — which nothing
- *   does automatically for a bare command-line binary with no app bundle. The
- *   fix is the same one every menu-bar-style utility (Alfred, Rectangle, etc.)
- *   uses: create an NSApplication and set its activation policy to
- *   "Accessory" — no Dock icon, no app menu bar, but a full WindowServer
- *   connection, which is exactly the "light UI" this project wants.
+ * An NSApplication with NSApplicationActivationPolicyAccessory is created
+ * before registering. System-wide key routing goes through the WindowServer,
+ * which only talks to processes holding a real GUI connection; a bare
+ * command-line binary has none, and the hotkey would never fire without this.
+ * Accessory policy gives that connection with no Dock icon and no menu bar.
  *
- * The handler (below) calls PopupWindow::toggle() to show/hide the popup and
- * render its current history — see window_mac.mm.
+ * The handler calls PopupWindow::toggle() to show/hide the popup and render
+ * its current history — see window_mac.mm.
  *
  * Threading: runEventLoop() must be called on the thread that owns the
- * NSApplication / hotkey event delivery — on macOS that means the process's
- * main thread. requestStop() may be called from any other thread (e.g. the
- * SIGTERM signal handler) to unblock it.
+ * NSApplication and hotkey event delivery — on macOS, the main thread.
+ * requestStop() may be called from any other thread (e.g. the SIGTERM signal
+ * handler) to unblock it.
  *
- * Configurable hotkey: the actual combination is read from the user config
- * file (see paths.h's getConfiguredHotkeySpec()) as a spec string like
- * "cmd+shift+v" — the default if unconfigured. parseHotkeySpec() below turns
- * that string into Carbon's modifier mask + virtual key code. Supported
- * modifiers: cmd/command, shift, option/alt, ctrl/control. Supported keys:
- * a-z, 0-9, and space — a deliberately bounded set (not the full keyboard)
- * that covers realistic hotkey choices without needing an exhaustive
- * virtual-keycode table. An unparseable or missing spec falls back to the
- * hardcoded default with a logged warning.
+ * Configurable hotkey: the combination is read from the user config file (see
+ * paths.h's getConfiguredHotkeySpec()) as a spec string like "cmd+shift+v".
+ * parseHotkeySpec() turns that into Carbon's modifier mask plus virtual key
+ * code. Supported modifiers: cmd/command, shift, option/alt, ctrl/control.
+ * Supported keys: a-z, 0-9 and space — a bounded set covering realistic
+ * choices without an exhaustive virtual-keycode table. An unparseable or
+ * missing spec falls back to the default with a logged warning.
+ *
+ * See docs/ENGINEERING_NOTES.md for the reasoning behind these choices.
  */
 
 #include "hotkey.h"
@@ -65,16 +52,13 @@
 namespace
 {
     // Set by requestStop() (e.g. from the signal handler's thread) and polled
-    // by a CFRunLoopTimer running on the main thread (see runEventLoop()).
+    // by a CFRunLoopTimer on the main thread (see runEventLoop()).
     //
-    // Design note: requestStop() deliberately does ONLY this atomic write —
-    // it does not call into AppKit ([NSApp stop:...]) directly. AppKit calls
-    // are not documented as safe to make from a signal handler's calling
-    // context (signals can interrupt malloc/Objective-C runtime machinery
-    // at an arbitrary point), and this project's signal handler already
-    // favors "safe, simple flag write" over "do the real work here" for
-    // exactly that reason. The CFRunLoopTimer below does the actual AppKit
-    // work later, during normal (non-signal) execution on the main run loop.
+    // requestStop() performs ONLY this atomic write; it never calls into
+    // AppKit. Signals can interrupt malloc or the Objective-C runtime at an
+    // arbitrary point, so AppKit calls are unsafe from a signal handler's
+    // context. The CFRunLoopTimer performs the actual AppKit work later,
+    // during normal execution on the main run loop.
     std::atomic<bool> g_stopRequested{false};
 
     // The Carbon hotkey callback below is a plain (capture-less) C function

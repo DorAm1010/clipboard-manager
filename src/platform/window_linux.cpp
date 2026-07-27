@@ -17,8 +17,7 @@
  *   library on most Linux desktops already (not a heavy new dependency the
  *   way Qt or Electron would be) and is the toolkit native GNOME/most Linux
  *   apps use, so this popup looks at home the same way NSPanel does on
- *   macOS. This tradeoff was discussed with and approved by the project
- *   owner before implementation.
+ *   macOS.
  *
  * Feature parity with window_mac.mm — same behavior, translated to GTK:
  *   - GtkListBox (not GtkTreeView) as the list — single click activates a row
@@ -110,10 +109,9 @@ namespace
     ClipboardManager *g_manager = nullptr;
 
     // Entries shown per page, and which page (0-based) is currently
-    // displayed. Matches the project's agreed pagination spec: 10/page, 5
-    // pages, 50 max (the cap comes from ClipboardManager(50, 500) in
-    // main.cpp). Only meaningful when g_searchQuery is empty — see
-    // refreshHistory().
+    // displayed: 10 per page, 5 pages, 50 entries max (the cap comes from
+    // ClipboardManager(50, 500) in main.cpp). Only meaningful when
+    // g_searchQuery is empty — see refreshHistory().
     constexpr size_t kPageSize = 10;
     size_t g_currentPage = 0;
 
@@ -223,15 +221,14 @@ namespace
     void refreshHistory(ClipboardManager &manager);
 
     // Grabs GTK keyboard focus on the currently-selected ROW widget, not the
-    // GtkListBox container. gtk_widget_grab_focus() on the container itself
-    // does not reliably move keyboard focus away from whatever GTK's
-    // default focus-on-map picked (typically the first focusable widget in
-    // the window, i.e. the search entry) — GtkListBoxRow is the actual
-    // focusable unit here, so it must be targeted directly. Also needed
-    // after every refreshHistory() call made while the list has focus:
-    // refreshHistory() destroys and recreates all row widgets, which would
-    // otherwise silently drop keyboard focus (the previously-focused row no
-    // longer exists) and break further list-driven key handling.
+    // GtkListBox container. gtk_widget_grab_focus() on the container does not
+    // reliably move keyboard focus away from whatever GTK's focus-on-map
+    // chose (typically the search entry); GtkListBoxRow is the focusable unit
+    // and must be targeted directly.
+    //
+    // Must also be called after any refreshHistory() performed while the list
+    // has focus: that rebuilds every row widget, so the focused row ceases to
+    // exist and focus is silently lost.
     void focusSelectedRow()
     {
         GtkListBoxRow *selected = gtk_list_box_get_selected_row(GTK_LIST_BOX(g_listBox));

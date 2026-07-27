@@ -22,7 +22,7 @@
  *   the same combination multiple times, once for each combination of the
  *   "ignored" lock modifiers being on or off (see ignoredMasks below).
  *
- * Wayland caveat (see the Linux implementation plan discussed with the user):
+ * Wayland caveat:
  *   This only works on X11 (or an XWayland-hosted session where the
  *   compositor still runs an X server for compatibility) — Wayland's security
  *   model deliberately blocks arbitrary clients from grabbing global keys.
@@ -58,13 +58,11 @@
  * avoids pulling in GLib's g_io_add_watch main-loop machinery while still
  * interleaving both event sources correctly on one thread.
  *
- * gtk_init_check() (not plain gtk_init()) is used deliberately: gtk_init()
- * aborts the whole process if it can't open a display connection, which
- * would break the graceful degradation this file already provides when no
- * X11 is available at all (see the Wayland caveat above) — a real regression
- * risk introduced by adding GTK. If GTK fails to initialize, gtkReady stays
- * false, the hotkey grab and daemon keep working exactly as in STEP 1 (the
- * handler just logs), and PopupWindow::toggle() is simply never called.
+ * gtk_init_check() is used rather than gtk_init() because gtk_init() aborts
+ * the process when it cannot open a display, which would defeat the graceful
+ * degradation described above. If GTK fails to initialise, gtkReady stays
+ * false: the hotkey grab and daemon keep working and PopupWindow::toggle() is
+ * never called.
  */
 
 #include "hotkey.h"

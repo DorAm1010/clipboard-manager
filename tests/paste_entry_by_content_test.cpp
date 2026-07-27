@@ -59,13 +59,10 @@ namespace
 
 int main()
 {
-    // std::filesystem::temp_directory_path() resolves to the right place on
-    // every platform (e.g. $TMPDIR/tmp on macOS/Linux, %TEMP% on Windows). A
-    // hardcoded "/tmp/..." previously broke on Windows CI runners, where
-    // there is no /tmp directory on the D: drive: the ofstream in
-    // writeTempHistoryFile() silently failed to open (never checked), so
-    // loadHistory() loaded 0 entries and every check below cascaded from
-    // that single failure.
+    // temp_directory_path() resolves per-platform ($TMPDIR on macOS/Linux,
+    // %TEMP% on Windows). A hardcoded "/tmp/..." does not exist on Windows
+    // runners, where the write would fail silently and every assertion below
+    // would cascade from an empty history.
     const std::string tempPath =
         (std::filesystem::temp_directory_path() / "paste_entry_by_content_test_history.txt").string();
     writeTempHistoryFile(tempPath);

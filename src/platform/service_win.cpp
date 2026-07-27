@@ -8,7 +8,7 @@
  *   - "Daemonizing" on Windows: there is no fork(). We detach from the
  *     console with FreeConsole() and write the PID to a file. (A truly
  *     robust background service would be a Windows Service via the SCM,
- *     but that is well beyond the scope of this learning project.)
+ *     which is out of scope here.)
  *   - Stopping: read the PID file and call TerminateProcess().
  *   - IPC: a TCP socket bound to the loopback interface (127.0.0.1).
  *
@@ -110,7 +110,7 @@ namespace
 
 long Service::isAlreadyRunning()
 {
-    std::ifstream pid_file(Service::PID_FILE_PATH);
+    std::ifstream pid_file(Service::pidFilePath());
     if (!pid_file.is_open())
     {
         return 0; // no PID file at all — nothing running
@@ -152,14 +152,13 @@ int Service::daemonize(char *argv[])
 {
     (void)argv; // only the Unix re-exec path needs argv
 
-
     // Detach from the parent console so the process keeps running without a
     // visible terminal window. FreeConsole() returns nonzero on success; we
     // ignore the result because a console may legitimately not be attached.
     FreeConsole();
 
     // Record our PID so `--kill` can find us later.
-    std::ofstream pid_file(Service::PID_FILE_PATH);
+    std::ofstream pid_file(Service::pidFilePath());
     if (pid_file.is_open())
     {
         pid_file << GetCurrentProcessId();
@@ -171,7 +170,7 @@ int Service::daemonize(char *argv[])
 
 int Service::stop()
 {
-    std::ifstream pid_file(Service::PID_FILE_PATH);
+    std::ifstream pid_file(Service::pidFilePath());
     if (!pid_file.is_open())
     {
         std::cerr << "Error: Daemon does not appear to be running (No PID file found).\n";
@@ -187,7 +186,7 @@ int Service::stop()
     if (hProcess == NULL)
     {
         std::cerr << "Failed to open process. It may have already exited.\n";
-        std::remove(Service::PID_FILE_PATH.c_str());
+        std::remove(Service::pidFilePath().c_str());
         std::remove(portFilePath().c_str());
         return EXIT_FAILURE;
     }
@@ -200,7 +199,7 @@ int Service::stop()
     {
         std::cout << "Daemon stopped successfully.\n";
         CloseHandle(hProcess);
-        std::remove(Service::PID_FILE_PATH.c_str()); // Clean up PID file
+        std::remove(Service::pidFilePath().c_str()); // Clean up PID file
         std::remove(portFilePath().c_str());         // Clean up port/token file
         return EXIT_SUCCESS;
     }

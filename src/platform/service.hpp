@@ -7,21 +7,42 @@
 
 namespace Service
 {
-    // Path where the PID file will be saved
-    const std::string PID_FILE_PATH = getDataDir() + "clipboard-manager.pid"; // For Windows, we will adapt this dynamically
-    const std::string SOCKET_PATH = getSocketPath();
+    /**
+     * @brief Absolute path to the daemon's PID file.
+     *
+     * Computed once, on first use. These are inline functions wrapping a
+     * function-local static rather than namespace-scope constants: a
+     * `const std::string` at namespace scope in a header has internal
+     * linkage, so every translation unit including this header would get its
+     * own copy and run getDataDir() — which creates directories and sets
+     * permissions — during static initialisation, before main().
+     */
+    inline const std::string &pidFilePath()
+    {
+        static const std::string path = getDataDir() + "clipboard-manager.pid";
+        return path;
+    }
+
+    /**
+     * @brief Absolute path to the IPC socket file (Unix only).
+     *
+     * Windows advertises a loopback port in its own file instead and never
+     * calls this; the lazy initialisation means it does no work there.
+     */
+    inline const std::string &socketPath()
+    {
+        static const std::string path = getSocketPath();
+        return path;
+    }
 
     /**
      * @brief Detach into the background as a daemon.
      *
      * On Unix this forks, starts a new session, and then RE-EXECUTES this same
-     * binary — hence the argv passthrough. The re-exec is not optional
-     * bookkeeping: macOS's libdispatch/XPC (which AppKit is built on) are
-     * explicitly unsupported in a forked child that never calls exec(), and
-     * running the popup that way sent AppKit into an infinite
-     * launch-service-retry loop that pegged a full CPU core. exec() gives the
-     * daemon a clean process image and fixes it. See the implementation in
-     * service_unix.cpp for the full explanation.
+     * binary — hence the argv passthrough. The re-exec is required, not
+     * bookkeeping: libdispatch and XPC (which AppKit is built on) are
+     * unsupported in a forked child that never calls exec(). See the
+     * implementation in service_unix.cpp.
      *
      * @param argv  The original argv, re-used verbatim for the exec. The
      *              re-executed process is told not to daemonize again via an
