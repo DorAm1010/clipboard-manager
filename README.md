@@ -94,7 +94,12 @@ Supported keys: `a`-`z`, `0`-`9`, `f1`-`f12`, `left`/`right`/`up`/`down`,
 keyboard layout.
 
 The syntax is identical on all three platforms. At least one modifier is
-required. Restart the daemon for changes to take effect.
+required.
+
+Changes take effect within about a second — the daemon re-reads the file while
+running, so there is no need to restart it. If the new value cannot be used,
+the previously working hotkey is kept (or the built-in default is substituted,
+matching what `--check-config` reports).
 
 > **Linux note:** avoid `ctrl+alt+f1` … `ctrl+alt+f12`. Those are reserved for
 > switching virtual terminals, so the system consumes them before any

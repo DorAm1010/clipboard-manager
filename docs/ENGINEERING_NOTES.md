@@ -264,6 +264,25 @@ with ctrl+shift, alt+shift, super+shift and shift alone. Only Ctrl+Alt+F<n>
 fails. `describeConfiguredHotkey()` on Linux now flags that combination so it
 is reported rather than discovered.
 
+### The config is re-read by polling, not by a file watcher
+
+Each backend's event loop already wakes periodically — a `CFRunLoopTimer` on
+macOS, a `select()` timeout on Linux, and on Windows a `SetTimer` added for
+this, since `GetMessage` otherwise blocks indefinitely. Re-reading a small
+file once a second there is far less machinery than three native file
+watchers (FSEvents, inotify, `ReadDirectoryChangesW`).
+
+The comparison is against the **resolved spec**, not the file's timestamp.
+That sidesteps coarse mtime granularity entirely, and avoids re-registering
+when an edit does not actually change the hotkey.
+
+A failed re-registration keeps the hotkey that is already working rather than
+leaving none. An unusable config value falls back to the built-in default,
+which matches both startup behaviour and what `--check-config` reports —
+deliberately, so the live daemon and that command can never disagree.
+
+---
+
 ---
 
 ## Testing and CI

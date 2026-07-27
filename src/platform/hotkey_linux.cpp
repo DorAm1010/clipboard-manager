@@ -20,7 +20,7 @@
  *   to be toggled on, because the X server reports those as extra bits in the
  *   event's modifier state. The fix every X11 hotkey utility uses is to grab
  *   the same combination multiple times, once for each combination of the
- *   "ignored" lock modifiers being on or off (see ignoredMasks below).
+ *   "ignored" lock modifiers being on or off (see forEachLockVariant below).
  *
  * Wayland caveat:
  *   This only works on X11 (or an XWayland-hosted session where the
@@ -79,6 +79,8 @@
 #include <sys/select.h>
 
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <algorithm>
 #include <cctype>
 #include <iostream>
@@ -178,6 +180,82 @@ namespace
     bool specIsUsable(const HotkeySpec::Parsed &parsed)
     {
         return parsed.isValid() && nativeKeySym(parsed.key) != NoSymbol;
+    }
+
+    // How often the config file is re-read while running, so an edited hotkey
+    // takes effect without restarting the daemon.
+    constexpr double kConfigPollSeconds = 1.0;
+
+    // One registration: the keycode and modifier mask actually grabbed.
+    struct ActiveGrab
+    {
+        KeyCode keycode = 0;
+        unsigned int modifiers = 0;
+    };
+
+    // The grab is taken once per combination of the ignorable lock modifiers
+    // (see numLockMask()) so it still fires regardless of NumLock/CapsLock.
+    void forEachLockVariant(unsigned int numLock, const std::function<void(unsigned int)> &fn)
+    {
+        for (unsigned int ignored : {0u, static_cast<unsigned int>(LockMask), numLock,
+                                     numLock | static_cast<unsigned int>(LockMask)})
+        {
+            fn(ignored);
+        }
+    }
+
+    void ungrab(Display *display, Window root, unsigned int numLock, const ActiveGrab &grab)
+    {
+        if (grab.keycode == 0)
+        {
+            return;
+        }
+        forEachLockVariant(numLock, [&](unsigned int ignored) {
+            XUngrabKey(display, grab.keycode, grab.modifiers | ignored, root);
+        });
+    }
+
+    // Grabs `spec`, writing the resulting registration to outGrab on success.
+    bool grabSpec(Display *display, Window root, unsigned int numLock,
+                  const std::string &spec, ActiveGrab &outGrab)
+    {
+        const HotkeySpec::Parsed parsed = HotkeySpec::parse(spec);
+        if (!specIsUsable(parsed))
+        {
+            return false;
+        }
+
+        const KeyCode keycode = XKeysymToKeycode(display, nativeKeySym(parsed.key));
+        if (keycode == 0)
+        {
+            return false;
+        }
+        const unsigned int mods = nativeModifiers(parsed.modifiers);
+
+        g_grabError.store(false);
+        XErrorHandler previousHandler = XSetErrorHandler(hotkeyErrorHandler);
+        forEachLockVariant(numLock, [&](unsigned int ignored) {
+            XGrabKey(display, keycode, mods | ignored, root, False, GrabModeAsync, GrabModeAsync);
+        });
+        // XGrabKey is asynchronous — a rejected grab arrives as an X error
+        // event, not a return value. XSync flushes any pending errors to the
+        // handler before g_grabError is checked.
+        XSync(display, False);
+        XSetErrorHandler(previousHandler);
+
+        if (g_grabError.load())
+        {
+            // Undo whichever variants did succeed, so a failed attempt leaves
+            // nothing behind.
+            forEachLockVariant(numLock, [&](unsigned int ignored) {
+                XUngrabKey(display, keycode, mods | ignored, root);
+            });
+            XSync(display, False);
+            return false;
+        }
+
+        outGrab = ActiveGrab{keycode, mods};
+        return true;
     }
 
     // Finds which modifier mask bit X11 has assigned to NumLock on this
@@ -295,47 +373,22 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         parsed = HotkeySpec::parse(spec);
     }
 
-    const unsigned int nativeMods = nativeModifiers(parsed.modifiers);
-    KeyCode keycode = XKeysymToKeycode(display, nativeKeySym(parsed.key));
-    if (keycode == 0)
-    {
-        std::cerr << "[Hotkey] Could not map hotkey \"" << spec << "\" to a keycode on "
-                     "this keyboard layout. The popup hotkey will not work; the daemon "
-                     "continues running without it.\n";
-        XCloseDisplay(display);
-        return;
-    }
-
     Window root = DefaultRootWindow(display);
     const unsigned int numLock = numLockMask(display);
 
-    // Grab the combination once per combination of the ignorable lock
-    // modifiers (see numLockMask()'s header comment) so the hotkey still
-    // fires regardless of NumLock/CapsLock state.
-    const unsigned int ignoredMasks[] = {0, LockMask, numLock, numLock | LockMask};
-
-    g_grabError.store(false);
-    XErrorHandler previousHandler = XSetErrorHandler(hotkeyErrorHandler);
-    for (unsigned int ignored : ignoredMasks)
-    {
-        XGrabKey(display, keycode, nativeMods | ignored, root,
-                 False, GrabModeAsync, GrabModeAsync);
-    }
-    // XGrabKey is asynchronous — a rejected grab arrives as an X error event,
-    // not a return value. XSync forces the server to flush any pending errors
-    // to our handler before we check g_grabError.
-    XSync(display, False);
-    XSetErrorHandler(previousHandler);
-
-    if (g_grabError.load())
+    ActiveGrab activeGrab;
+    if (!grabSpec(display, root, numLock, spec, activeGrab))
     {
         std::cerr << "[Hotkey] Failed to register global hotkey \"" << spec
                   << "\" — it may already be grabbed by another application "
-                     "(window manager, another instance, etc.). The daemon "
-                     "continues running without it.\n";
+                     "(window manager, another instance, etc.), or name a key "
+                     "this keyboard layout lacks. The daemon continues running "
+                     "without it.\n";
         XCloseDisplay(display);
         return;
     }
+
+    std::string currentSpec = spec;
 
     std::cout << "[Hotkey] Registered " << spec << ". Listening...\n"
               << std::flush;
@@ -345,6 +398,8 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
     // too so popup-window UI events (clicks, keystrokes) get serviced
     // promptly rather than waiting for the periodic timeout below.
     const int gdkFd = gtkReady ? ConnectionNumber(GDK_DISPLAY_XDISPLAY(gdk_display_get_default())) : -1;
+
+    auto lastConfigCheck = std::chrono::steady_clock::now();
 
     while (!g_stopRequested.load())
     {
@@ -358,9 +413,10 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
                 // of, so the comparison below only looks at the modifiers the
                 // user actually configured.
                 const unsigned int relevantMods = event.xkey.state & ~(LockMask | numLock);
-                if (event.xkey.keycode == keycode && relevantMods == nativeMods)
+                if (event.xkey.keycode == activeGrab.keycode &&
+                    relevantMods == activeGrab.modifiers)
                 {
-                    std::cout << "[Hotkey] " << spec << " pressed! Toggling popup...\n"
+                    std::cout << "[Hotkey] " << currentSpec << " pressed! Toggling popup...\n"
                               << std::flush;
                     if (gtkReady)
                     {
@@ -381,6 +437,55 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         if (g_stopRequested.load())
         {
             break;
+        }
+
+        // Re-read the config periodically so an edited hotkey takes effect
+        // without restarting the daemon. Comparing the resolved spec rather
+        // than the file's timestamp is immune to coarse mtime granularity and
+        // to edits that do not change the hotkey.
+        {
+            const auto nowTime = std::chrono::steady_clock::now();
+            if (std::chrono::duration<double>(nowTime - lastConfigCheck).count() >= kConfigPollSeconds)
+            {
+                lastConfigCheck = nowTime;
+
+                const Hotkey::ConfigStatus status = Hotkey::describeConfiguredHotkey();
+                const std::string desired = status.effectiveSpec;
+                if (desired != currentSpec)
+                {
+                    ActiveGrab newGrab;
+                    if (grabSpec(display, root, numLock, desired, newGrab))
+                    {
+                        ungrab(display, root, numLock, activeGrab);
+                        activeGrab = newGrab;
+                        if (!status.requestedSpecIsValid)
+                        {
+                            std::cerr << "[Hotkey] Config value \"" << status.requestedSpec
+                                      << "\" is not usable; falling back to " << desired << ".\n";
+                        }
+                        else
+                        {
+                            std::cout << "[Hotkey] Config changed; now listening for "
+                                      << desired << ".\n"
+                                      << std::flush;
+                        }
+                        if (!status.platformWarning.empty())
+                        {
+                            std::cerr << "[Hotkey] " << status.platformWarning << "\n";
+                        }
+                    }
+                    else
+                    {
+                        // Keep the working grab rather than ending up with
+                        // none. currentSpec is still advanced so this is
+                        // reported once instead of every second.
+                        std::cerr << "[Hotkey] Config changed to \"" << desired
+                                  << "\", but it could not be registered; still "
+                                     "listening for " << currentSpec << ".\n";
+                    }
+                    currentSpec = desired;
+                }
+            }
         }
 
         // Block on the X11 connection file descriptor(s) with a timeout, so
@@ -404,10 +509,7 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         select(maxfd + 1, &fds, nullptr, nullptr, &tv);
     }
 
-    for (unsigned int ignored : ignoredMasks)
-    {
-        XUngrabKey(display, keycode, nativeMods | ignored, root);
-    }
+    ungrab(display, root, numLock, activeGrab);
     XCloseDisplay(display);
 }
 

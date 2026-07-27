@@ -180,6 +180,42 @@ namespace
     {
         return parsed.isValid() && nativeKeyCode(parsed.key) >= 0;
     }
+
+    // How often the config file is re-read while running, so an edited hotkey
+    // takes effect without restarting the daemon.
+    constexpr CFAbsoluteTime kConfigPollSeconds = 1.0;
+
+    EventHotKeyID makeHotkeyId()
+    {
+        EventHotKeyID id{};
+        id.signature = 'CBMH'; // arbitrary 4-char tag, unique to this app
+        id.id = 1;
+        return id;
+    }
+
+    // Registers `spec`, writing the new reference to outRef on success.
+    bool registerSpec(const std::string &spec, EventHotKeyRef &outRef)
+    {
+        const HotkeySpec::Parsed parsed = HotkeySpec::parse(spec);
+        if (!specIsUsable(parsed))
+        {
+            return false;
+        }
+
+        EventHotKeyID hotKeyID = makeHotkeyId();
+        EventHotKeyRef ref{};
+        const OSStatus status = RegisterEventHotKey(
+            static_cast<UInt32>(nativeKeyCode(parsed.key)), nativeModifiers(parsed.modifiers),
+            hotKeyID, GetApplicationEventTarget(), 0, &ref);
+
+        if (status != noErr)
+        {
+            return false;
+        }
+
+        outRef = ref;
+        return true;
+    }
 }
 
 Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
@@ -220,10 +256,7 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
     // entry. See window_mac.mm for what this permission is used for.
     PopupWindow::ensureAccessibilityPermission();
 
-    EventHotKeyRef hotKeyRef{};
-    EventHotKeyID hotKeyID{};
-    hotKeyID.signature = 'CBMH'; // arbitrary 4-char tag, unique to this app
-    hotKeyID.id = 1;
+    __block EventHotKeyRef hotKeyRef{};
 
     // Read the user's configured hotkey (see paths.h), falling back to the
     // hardcoded default if unconfigured, unparseable, or invalid.
@@ -239,17 +272,17 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
     }
     g_hotkeyDisplayName = spec;
 
-    OSStatus regStatus = RegisterEventHotKey(
-        static_cast<UInt32>(nativeKeyCode(parsed.key)), nativeModifiers(parsed.modifiers),
-        hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef);
-
-    if (regStatus != noErr)
+    if (!registerSpec(spec, hotKeyRef))
     {
         std::cerr << "[Hotkey] Failed to register global hotkey \"" << spec
-                  << "\" (OSStatus " << regStatus << "). The popup hotkey will "
-                  << "not work; the daemon continues running without it.\n";
+                  << "\". It may already be taken by another application; the "
+                     "daemon continues running without it.\n";
         return;
     }
+
+    // Tracks what is currently registered, so the reload check below can tell
+    // whether an edited config actually changed anything.
+    __block std::string currentSpec = spec;
 
     EventTypeSpec eventType{};
     eventType.eventClass = kEventClassKeyboard;
@@ -281,16 +314,67 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         return;
     }
 
-    // Poll g_stopRequested on the main run loop (same "check a flag on a
-    // short timer" idiom already used for the IPC accept loop's shutdown
-    // check in service_unix.cpp/service_win.cpp). When it flips true, ask
-    // NSApplication to stop, then post a no-op event to actually wake up
-    // [NSApp run] — NSApp stop: only takes effect after the run loop
-    // processes one more event, a well-known NSApplication quirk.
+    __block CFAbsoluteTime lastConfigCheck = CFAbsoluteTimeGetCurrent();
+
+    // This timer serves two purposes on the main run loop: noticing a stop
+    // request, and re-reading the config so an edited hotkey takes effect
+    // without restarting the daemon.
+    //
+    // On stop it asks NSApplication to stop and then posts a no-op event to
+    // actually wake [NSApp run] — NSApp stop: only takes effect after the run
+    // loop processes one more event.
     CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(
         kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.2, 0.2, 0, 0,
         ^(CFRunLoopTimerRef timerRef)
         {
+            if (!g_stopRequested.load())
+            {
+                const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                if (now - lastConfigCheck >= kConfigPollSeconds)
+                {
+                    lastConfigCheck = now;
+
+                    // Compare against the resolved spec rather than the file's
+                    // timestamp: it is immune to coarse mtime granularity and
+                    // to edits that do not actually change the hotkey.
+                    const Hotkey::ConfigStatus status = Hotkey::describeConfiguredHotkey();
+                    const std::string desired = status.effectiveSpec;
+                    if (desired != currentSpec)
+                    {
+                        EventHotKeyRef newRef{};
+                        if (registerSpec(desired, newRef))
+                        {
+                            UnregisterEventHotKey(hotKeyRef);
+                            hotKeyRef = newRef;
+                            currentSpec = desired;
+                            g_hotkeyDisplayName = desired;
+                            if (!status.requestedSpecIsValid)
+                            {
+                                std::cerr << "[Hotkey] Config value \"" << status.requestedSpec
+                                          << "\" is not usable; falling back to " << desired
+                                          << ".\n";
+                            }
+                            else
+                            {
+                                std::cout << "[Hotkey] Config changed; now listening for "
+                                          << desired << ".\n"
+                                          << std::flush;
+                            }
+                        }
+                        else
+                        {
+                            // Keep the working hotkey rather than ending up with
+                            // none. Reported once, because currentSpec is left
+                            // unchanged and this would otherwise repeat every second.
+                            std::cerr << "[Hotkey] Config changed to \"" << desired
+                                      << "\", but it could not be registered; still "
+                                         "listening for " << currentSpec << ".\n";
+                            currentSpec = desired;
+                        }
+                    }
+                }
+            }
+
             if (g_stopRequested.load())
             {
                 [NSApp stop:nil];

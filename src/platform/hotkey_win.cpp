@@ -148,6 +148,28 @@ namespace
     {
         return parsed.isValid() && nativeKeyCode(parsed.key) != 0;
     }
+
+    // How often the config file is re-read while running, so an edited hotkey
+    // takes effect without restarting the daemon.
+    constexpr UINT kConfigPollMs = 1000;
+
+    // Registers `spec` under kHotkeyId. Any previous registration of that id
+    // must already have been released, since the id can only be held once.
+    //
+    // MOD_NOREPEAT (Windows 7+) suppresses repeated WM_HOTKEY messages while
+    // the combination is held down; without it, holding the hotkey would
+    // toggle the popup open and closed repeatedly.
+    bool registerSpec(const std::string &spec)
+    {
+        const HotkeySpec::Parsed parsed = HotkeySpec::parse(spec);
+        if (!specIsUsable(parsed))
+        {
+            return false;
+        }
+        return RegisterHotKey(nullptr, kHotkeyId,
+                              nativeModifiers(parsed.modifiers) | MOD_NOREPEAT,
+                              nativeKeyCode(parsed.key)) != 0;
+    }
 }
 
 Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
@@ -185,12 +207,7 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         parsed = HotkeySpec::parse(spec);
     }
 
-    // MOD_NOREPEAT (available since Windows 7) suppresses repeated WM_HOTKEY
-    // messages while the combination is held down — without it, holding the
-    // hotkey would toggle the popup open/closed repeatedly.
-    if (!RegisterHotKey(nullptr, kHotkeyId,
-                        nativeModifiers(parsed.modifiers) | MOD_NOREPEAT,
-                        nativeKeyCode(parsed.key)))
+    if (!registerSpec(spec))
     {
         std::cerr << "[Hotkey] Failed to register global hotkey \"" << spec
                   << "\" (error " << GetLastError() << ") — it may already be "
@@ -198,6 +215,10 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
                      "running without it.\n";
         return;
     }
+
+    // Tracks what is currently registered, so the reload check can tell
+    // whether an edited config actually changed anything.
+    std::string currentSpec = spec;
 
     PopupWindow::ensureAccessibilityPermission();
 
@@ -212,6 +233,11 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         return;
     }
 
+    // GetMessage blocks indefinitely, so a timer is needed to wake the loop
+    // for the periodic config check. A NULL-window timer posts WM_TIMER
+    // straight to this thread's queue.
+    const UINT_PTR configTimer = SetTimer(nullptr, 0, kConfigPollMs, nullptr);
+
     MSG msg;
     BOOL result;
     while ((result = GetMessage(&msg, nullptr, 0, 0)) != 0)
@@ -222,9 +248,54 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         }
         if (msg.message == WM_HOTKEY && msg.wParam == kHotkeyId)
         {
-            std::cout << "[Hotkey] " << spec << " pressed! Toggling popup...\n"
+            std::cout << "[Hotkey] " << currentSpec << " pressed! Toggling popup...\n"
                       << std::flush;
             PopupWindow::toggle(manager);
+        }
+        else if (msg.message == WM_TIMER && msg.wParam == configTimer)
+        {
+            // Compare the resolved spec rather than the file's timestamp: it
+            // is immune to coarse mtime granularity and to edits that do not
+            // actually change the hotkey.
+            const Hotkey::ConfigStatus status = Hotkey::describeConfiguredHotkey();
+            const std::string desired = status.effectiveSpec;
+            if (desired != currentSpec)
+            {
+                // The id can only be held once, so the old registration has to
+                // go before the new one is attempted.
+                UnregisterHotKey(nullptr, kHotkeyId);
+
+                if (registerSpec(desired))
+                {
+                    if (!status.requestedSpecIsValid)
+                    {
+                        std::cerr << "[Hotkey] Config value \"" << status.requestedSpec
+                                  << "\" is not usable; falling back to " << desired << ".\n";
+                    }
+                    else
+                    {
+                        std::cout << "[Hotkey] Config changed; now listening for "
+                                  << desired << ".\n"
+                                  << std::flush;
+                    }
+                }
+                else if (registerSpec(currentSpec))
+                {
+                    // Put the working hotkey back rather than ending up with
+                    // none. Reported once, since currentSpec advances below.
+                    std::cerr << "[Hotkey] Config changed to \"" << desired
+                              << "\", but it could not be registered; still "
+                                 "listening for " << currentSpec << ".\n";
+                }
+                else
+                {
+                    std::cerr << "[Hotkey] Config changed to \"" << desired
+                              << "\", which could not be registered, and the "
+                                 "previous hotkey could not be restored. The "
+                                 "popup hotkey is now inactive.\n";
+                }
+                currentSpec = desired;
+            }
         }
         else
         {
@@ -236,6 +307,10 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         }
     }
 
+    if (configTimer != 0)
+    {
+        KillTimer(nullptr, configTimer);
+    }
     UnregisterHotKey(nullptr, kHotkeyId);
 }
 
