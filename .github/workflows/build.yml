@@ -120,12 +120,50 @@ jobs:
 
                       # Prove the re-executed process is actually functional,
                       # not merely alive, by round-tripping a request over IPC.
-                      ./build/clipboard-manager --history
+                      #
+                      # --history reports a connection failure on stdout but
+                      # still exits 0, so its exit status proves nothing — the
+                      # output has to be inspected. Retry while the socket is
+                      # still being set up (the daemon binds it on a background
+                      # thread, so it is not ready the instant the PID file
+                      # appears).
+                      ipc_ok=0
+                      for _ in $(seq 1 20); do
+                          if ! ./build/clipboard-manager --history 2>&1 | grep -q "Failed to connect"; then
+                              ipc_ok=1
+                              break
+                          fi
+                          sleep 0.5
+                      done
+                      if [ "$ipc_ok" -ne 1 ]; then
+                          echo "Daemon never became reachable over IPC after re-exec."
+                          exit 1
+                      fi
+                      echo "IPC round-trip OK"
 
                       ./build/clipboard-manager --kill
-                      sleep 1
-                      if kill -0 "$pid" 2>/dev/null; then
-                          echo "Daemon still running after --kill."
+
+                      # Poll rather than sleeping a fixed second: a clean
+                      # shutdown takes ~1.5s, because the IPC accept loop waits
+                      # on a 1-second poll() timeout before it re-checks the
+                      # stop flag. A 1s wait reported a false failure locally.
+                      #
+                      # Check the process STATE, not just kill -0. An exited
+                      # process that has not been reaped yet is a zombie, and
+                      # kill -0 still succeeds on a zombie — which also
+                      # produced a false failure. Zombie means it exited, so
+                      # treat Z (and a vanished /proc entry) as success.
+                      stopped=0
+                      for _ in $(seq 1 20); do
+                          state=$(awk "/^State:/{print \$2}" /proc/"$pid"/status 2>/dev/null || echo GONE)
+                          if [ "$state" = "GONE" ] || [ "$state" = "Z" ]; then
+                              stopped=1
+                              break
+                          fi
+                          sleep 0.5
+                      done
+                      if [ "$stopped" -ne 1 ]; then
+                          echo "Daemon still running 10s after --kill (state=$state)."
                           exit 1
                       fi
                       echo "detached daemon start/re-exec/IPC/kill all OK"
