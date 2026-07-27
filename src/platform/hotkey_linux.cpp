@@ -119,6 +119,10 @@ namespace
         return XStringToKeysym(name.c_str());
     }
 
+    // The combination used when the config file supplies none, or
+    // supplies one this platform cannot parse.
+    const std::string kDefaultSpec = "cmd+shift+v";
+
     struct HotkeySpec
     {
         unsigned int modifiers = 0;
@@ -157,6 +161,8 @@ namespace
                 result.modifiers |= Mod1Mask;
             else if (t == "ctrl" || t == "control")
                 result.modifiers |= ControlMask;
+            else if (t == "space")
+                result.keysym = XK_space;
             else if (t.size() == 1)
             {
                 KeySym ks = keysymForChar(t[0]);
@@ -206,6 +212,27 @@ namespace
     }
 }
 
+Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
+{
+    ConfigStatus status;
+    status.configFilePath = getConfigFilePath();
+
+    // A sentinel distinguishes "the file supplied this" from "the file was
+    // absent or had no hotkey line", which getConfiguredHotkeySpec() answers
+    // only by handing the default straight back.
+    const std::string sentinel = "\x01no-config\x01";
+    const std::string fromFile = getConfiguredHotkeySpec(sentinel);
+
+    status.configFileProvidedSpec = (fromFile != sentinel);
+    status.requestedSpec = status.configFileProvidedSpec ? fromFile : kDefaultSpec;
+
+    const HotkeySpec parsed = parseHotkeySpec(status.requestedSpec);
+    status.requestedSpecIsValid = !(parsed.keysym == NoSymbol || parsed.modifiers == 0);
+    status.effectiveSpec = status.requestedSpecIsValid ? status.requestedSpec : kDefaultSpec;
+
+    return status;
+}
+
 void Hotkey::runEventLoop(ClipboardManager &manager)
 {
     Display *display = XOpenDisplay(nullptr);
@@ -235,7 +262,6 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
         PopupWindow::ensureAccessibilityPermission();
     }
 
-    const std::string kDefaultSpec = "cmd+shift+v";
     std::string spec = getConfiguredHotkeySpec(kDefaultSpec);
     HotkeySpec parsed = parseHotkeySpec(spec);
 

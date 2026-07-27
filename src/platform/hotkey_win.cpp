@@ -73,6 +73,10 @@ namespace
     // another thread) knows which thread's message queue to post WM_QUIT to.
     std::atomic<DWORD> g_hotkeyThreadId{0};
 
+    // The combination used when the config file supplies none, or
+    // supplies one this platform cannot parse.
+    const std::string kDefaultSpec = "cmd+shift+v";
+
     struct HotkeySpec
     {
         UINT modifiers = 0;
@@ -134,6 +138,8 @@ namespace
                 result.modifiers |= MOD_ALT;
             else if (t == "ctrl" || t == "control")
                 result.modifiers |= MOD_CONTROL;
+            else if (t == "space")
+                result.vkCode = VK_SPACE;
             else if (t.size() == 1)
             {
                 UINT vk = virtualKeyCodeForChar(t[0]);
@@ -151,11 +157,31 @@ namespace
     }
 }
 
+Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
+{
+    ConfigStatus status;
+    status.configFilePath = getConfigFilePath();
+
+    // A sentinel distinguishes "the file supplied this" from "the file was
+    // absent or had no hotkey line", which getConfiguredHotkeySpec() answers
+    // only by handing the default straight back.
+    const std::string sentinel = "\x01no-config\x01";
+    const std::string fromFile = getConfiguredHotkeySpec(sentinel);
+
+    status.configFileProvidedSpec = (fromFile != sentinel);
+    status.requestedSpec = status.configFileProvidedSpec ? fromFile : kDefaultSpec;
+
+    const HotkeySpec parsed = parseHotkeySpec(status.requestedSpec);
+    status.requestedSpecIsValid = !(parsed.vkCode == 0 || parsed.modifiers == 0);
+    status.effectiveSpec = status.requestedSpecIsValid ? status.requestedSpec : kDefaultSpec;
+
+    return status;
+}
+
 void Hotkey::runEventLoop(ClipboardManager &manager)
 {
     g_hotkeyThreadId.store(GetCurrentThreadId());
 
-    const std::string kDefaultSpec = "cmd+shift+v";
     std::string spec = getConfiguredHotkeySpec(kDefaultSpec);
     HotkeySpec parsed = parseHotkeySpec(spec);
 

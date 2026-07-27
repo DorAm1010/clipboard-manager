@@ -76,7 +76,9 @@ those platforms) anywhere on your system to open the popup:
 
 ### Configuring the hotkey
 
-Edit `config.txt` in the app's data directory and add a line like:
+The first time the daemon starts it writes a commented `config.txt` into the
+app's data directory (it never overwrites an existing one). Edit the `hotkey`
+line:
 
 ```
 hotkey=ctrl+alt+v
@@ -84,7 +86,18 @@ hotkey=ctrl+alt+v
 
 Supported modifiers: `cmd`/`command` (Super/Windows key on Windows/Linux),
 `ctrl`/`control`, `alt`/`option`, `shift`. Supported keys: `a`-`z`, `0`-`9`,
-`space`. Restart the daemon for changes to take effect.
+`space`. At least one modifier is required. Restart the daemon for changes to
+take effect.
+
+To see which hotkey is actually in effect — and whether your config parsed:
+
+```bash
+clipboard-manager --check-config
+```
+
+It exits non-zero if the configured hotkey was rejected. The daemon also warns
+on the terminal when you start it with `-d`, since once detached it has no way
+to tell you anything.
 
 The data directory (also where `history.txt` and the config file live) is:
 

@@ -116,3 +116,62 @@ std::string getConfiguredHotkeySpec(const std::string &defaultSpec)
 
     return defaultSpec; // file exists but has no (valid) "hotkey" line
 }
+
+bool ensureDefaultConfigFile(const std::string &defaultHotkeySpec)
+{
+    const std::string path = getConfigFilePath();
+
+    // Never touch an existing file: it may hold the user's own settings.
+    {
+        std::ifstream existing(path);
+        if (existing.is_open())
+        {
+            return false;
+        }
+    }
+
+    std::ofstream out(path);
+    if (!out.is_open())
+    {
+        return false;
+    }
+
+    out << "# clipboard-manager configuration\n"
+           "#\n"
+           "# Lines starting with '#' are ignored, as is anything without an '='.\n"
+           "#\n"
+           "# hotkey — the global shortcut that opens the clipboard popup.\n"
+           "#\n"
+           "#   Modifiers: cmd, ctrl, alt, shift\n"
+           "#              'cmd' is the Command key on macOS and the Super /\n"
+           "#              Windows key elsewhere; 'super', 'meta' and 'win' are\n"
+           "#              accepted as aliases for it on Linux and Windows.\n"
+           "#              'option' is an alias for 'alt'.\n"
+           "#   Key:       a single letter (a-z), digit (0-9), or the word\n"
+           "#              'space'. Function keys and punctuation are not\n"
+           "#              supported yet.\n"
+           "#   At least one modifier is required.\n"
+           "#\n"
+           "#   Examples:  hotkey=ctrl+alt+v\n"
+           "#              hotkey=cmd+shift+space\n"
+           "#\n"
+           "# After editing, restart the daemon for the change to take effect:\n"
+           "#   clipboard-manager --kill && clipboard-manager -d\n"
+           "#\n"
+           "# To see which hotkey is actually in effect (and whether this file\n"
+           "# parsed correctly):\n"
+           "#   clipboard-manager --check-config\n"
+           "\n"
+           "hotkey="
+        << defaultHotkeySpec << "\n";
+
+    out.close();
+
+    // The data directory is already owner-only, but the config file is set
+    // explicitly too rather than relying on the inherited umask.
+    std::error_code ec;
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace, ec);
+
+    return true;
+}

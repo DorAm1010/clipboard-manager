@@ -2,10 +2,44 @@
 
 #include "ClipboardManager.h"
 
+#include <string>
+
 // Cross-platform declaration for the global-hotkey listener, implemented on
 // all three platforms (hotkey_mac.mm, hotkey_linux.cpp, hotkey_win.cpp).
 namespace Hotkey
 {
+    /// What the configured hotkey resolves to, without registering anything.
+    struct ConfigStatus
+    {
+        /// Absolute path of the config file consulted, whether or not it exists.
+        std::string configFilePath;
+
+        /// True if that file exists and contains a usable "hotkey" line.
+        bool configFileProvidedSpec = false;
+
+        /// The spec that was requested: the file's value if it supplied one,
+        /// otherwise the built-in default.
+        std::string requestedSpec;
+
+        /// Whether requestedSpec parses into a real modifier+key combination
+        /// on THIS platform. The supported key set differs per platform, so
+        /// this is deliberately answered by each platform's own parser.
+        bool requestedSpecIsValid = false;
+
+        /// The spec that will actually be registered — equal to requestedSpec
+        /// when it is valid, otherwise the built-in default.
+        std::string effectiveSpec;
+    };
+
+    /**
+     * @brief Resolve the configured hotkey without registering it.
+     *
+     * Lets the CLI report configuration problems while still attached to a
+     * terminal. Once the daemon has detached, its stdout and stderr go to
+     * /dev/null, so a warning printed from the event loop would never be seen.
+     */
+    ConfigStatus describeConfiguredHotkey();
+
     /**
      * @brief Register the global hotkey and block, pumping the platform event
      *        loop, until requestStop() is called (from any thread).

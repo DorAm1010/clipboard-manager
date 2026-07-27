@@ -55,3 +55,19 @@ std::string getConfigFilePath();
  *                     be read, or has no "hotkey" line.
  */
 std::string getConfiguredHotkeySpec(const std::string &defaultSpec);
+
+/**
+ * @brief Write a commented starter config file if none exists yet.
+ *
+ * Without this the feature is undiscoverable: the daemon reads a file the
+ * user has to know the path, name and syntax of in advance. Writing a
+ * self-documenting template on first run makes the settings visible.
+ *
+ * Never modifies an existing file, so a user's edits are always safe.
+ *
+ * @param defaultHotkeySpec  The built-in default, written into the template
+ *                           so it doubles as a working example.
+ * @return true if a file was created, false if one already existed or could
+ *         not be written.
+ */
+bool ensureDefaultConfigFile(const std::string &defaultHotkeySpec);

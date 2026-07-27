@@ -480,6 +480,67 @@ void runAsDaemon()
     manager.saveHistory(getHistoryFilePath());
 }
 
+
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+/**
+ * @brief Print where the hotkey is configured and what is actually in effect.
+ *
+ * Backs --check-config. The daemon cannot report this itself: once detached
+ * its stdout and stderr are /dev/null, so a bad hotkey would otherwise just
+ * appear not to work with no explanation anywhere.
+ *
+ * @return 0 when the configuration is usable, 1 when it was rejected and the
+ *         default is being substituted, so scripts can detect the problem.
+ */
+int reportHotkeyConfig()
+{
+    const Hotkey::ConfigStatus status = Hotkey::describeConfiguredHotkey();
+
+    std::cout << "Config file: " << status.configFilePath << "\n";
+    if (!status.configFileProvidedSpec)
+    {
+        std::cout << "  No 'hotkey' setting found; using the built-in default.\n";
+    }
+
+    std::cout << "Hotkey:      " << status.effectiveSpec << "\n";
+
+    if (!status.requestedSpecIsValid)
+    {
+        std::cerr << "\nWarning: \"" << status.requestedSpec
+                  << "\" is not a hotkey this platform can use, so the default"
+                     " is being used instead.\n"
+                     "         A hotkey needs at least one modifier (cmd, ctrl,"
+                     " alt, shift) plus a\n"
+                     "         single letter, digit, or 'space' —"
+                     " for example: hotkey=ctrl+alt+v\n";
+        return 1;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief Warn on the terminal if the configured hotkey will not be used.
+ *
+ * Called before Service::daemonize() detaches, which is the last moment the
+ * process can still reach the user's terminal.
+ */
+void warnIfHotkeyConfigUnusable()
+{
+    const Hotkey::ConfigStatus status = Hotkey::describeConfiguredHotkey();
+    if (status.requestedSpecIsValid)
+    {
+        return;
+    }
+
+    std::cerr << "Warning: hotkey \"" << status.requestedSpec << "\" in "
+              << status.configFilePath << "\n"
+                 "         is not usable on this platform; falling back to "
+              << status.effectiveSpec << ".\n"
+                 "         Run 'clipboard-manager --check-config' for details.\n";
+}
+#endif
+
 /**
  * @brief Program entry point.
  *
@@ -505,10 +566,13 @@ int main(int argc, char *argv[])
     bool stop_mode{false};
     bool history_mode{false};
     bool foreground_mode{false};
+    bool check_config_mode{false};
 
     auto d_flag = app.add_flag("-d,--daemon", daemon_mode, "Run app as a background daemon");
     auto s_flag = app.add_flag("-k,--kill", stop_mode, "kill the running daemon process");
     auto history_flag = app.add_flag("-H,--history", history_mode, "Show the clipboard history and exit");
+    auto check_config_flag = app.add_flag("-c,--check-config", check_config_mode,
+                                          "Show the config file path and which hotkey is in effect, then exit");
     // Debug aid: run the daemon's logic (polling + IPC + hotkey) WITHOUT
     // forking/detaching, so stdout/stderr stay attached to the terminal.
     // Real `--daemon` redirects them to /dev/null (see Service::daemonize()),
@@ -524,6 +588,9 @@ int main(int argc, char *argv[])
     d_flag->excludes(s_flag);
     d_flag->excludes(history_flag);
     s_flag->excludes(history_flag);
+    check_config_flag->excludes(d_flag);
+    check_config_flag->excludes(s_flag);
+    check_config_flag->excludes(history_flag);
 
     // Enforce parsing constraints rules cleanly
     CLI11_PARSE(app, argc, argv);
@@ -537,6 +604,13 @@ int main(int argc, char *argv[])
     if (!daemon_mode && !stop_mode && !history_mode && !isatty(fileno(stdin)))
     {
         daemon_mode = true;
+    }
+#endif
+
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (check_config_mode)
+    {
+        return reportHotkeyConfig();
     }
 #endif
 
@@ -576,6 +650,11 @@ int main(int argc, char *argv[])
                       << "). Use --kill to stop it first.\n";
             return 1;
         }
+
+        // Both of these must happen while the terminal is still attached:
+        // after daemonize() the process can no longer tell the user anything.
+        ensureDefaultConfigFile(Hotkey::describeConfiguredHotkey().effectiveSpec);
+        warnIfHotkeyConfigUnusable();
 
         if (foreground_mode)
         {

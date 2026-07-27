@@ -120,6 +120,10 @@ namespace
         }
     }
 
+    // The combination used when the config file supplies none, or
+    // supplies one this platform cannot parse.
+    const std::string kDefaultSpec = "cmd+shift+v";
+
     struct HotkeySpec
     {
         UInt32 modifiers = 0;
@@ -158,6 +162,8 @@ namespace
                 result.modifiers |= optionKey;
             else if (t == "ctrl" || t == "control")
                 result.modifiers |= controlKey;
+            else if (t == "space")
+                result.keyCode = kVK_Space;
             else if (t.size() == 1)
             {
                 int vk = virtualKeyCodeForChar(t[0]);
@@ -173,6 +179,27 @@ namespace
 
         return result;
     }
+}
+
+Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
+{
+    ConfigStatus status;
+    status.configFilePath = getConfigFilePath();
+
+    // A sentinel distinguishes "the file supplied this" from "the file was
+    // absent or had no hotkey line", which getConfiguredHotkeySpec() answers
+    // only by handing the default straight back.
+    const std::string sentinel = "\x01no-config\x01";
+    const std::string fromFile = getConfiguredHotkeySpec(sentinel);
+
+    status.configFileProvidedSpec = (fromFile != sentinel);
+    status.requestedSpec = status.configFileProvidedSpec ? fromFile : kDefaultSpec;
+
+    const HotkeySpec parsed = parseHotkeySpec(status.requestedSpec);
+    status.requestedSpecIsValid = !(parsed.keyCode < 0 || parsed.modifiers == 0);
+    status.effectiveSpec = status.requestedSpecIsValid ? status.requestedSpec : kDefaultSpec;
+
+    return status;
 }
 
 void Hotkey::runEventLoop(ClipboardManager &manager)
@@ -200,7 +227,6 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
 
     // Read the user's configured hotkey (see paths.h), falling back to the
     // hardcoded default if unconfigured, unparseable, or invalid.
-    const std::string kDefaultSpec = "cmd+shift+v";
     std::string spec = getConfiguredHotkeySpec(kDefaultSpec);
     HotkeySpec parsed = parseHotkeySpec(spec);
 
