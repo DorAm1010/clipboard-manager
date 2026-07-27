@@ -75,6 +75,7 @@
  */
 
 #include "window.h"
+#include "PopupModel.h"
 
 #include <gtk/gtk.h>
 #include <gdk/gdkx.h>
@@ -108,45 +109,15 @@ namespace
     // g_hotkeyManager uses in hotkey_mac.mm/hotkey_linux.cpp.
     ClipboardManager *g_manager = nullptr;
 
-    // Entries shown per page, and which page (0-based) is currently
-    // displayed: 10 per page, 5 pages, 50 entries max (the cap comes from
-    // ClipboardManager(50, 500) in main.cpp). Only meaningful when
-    // g_searchQuery is empty — see refreshHistory().
-    constexpr size_t kPageSize = 10;
-    size_t g_currentPage = 0;
+    // Pagination and search state, plus the row/status content derived from
+    // it. Shared with the macOS and Windows backends — see PopupModel.
+    PopupModel g_model{"  (\u2190 / \u2192)"};
 
-    // Current search entry text, kept in sync via on_search_changed(). Empty
-    // means "not searching" — show the paginated full history instead.
-    std::string g_searchQuery;
-
-    // Parallel array to the visible GtkListBox rows: g_rowRawContents[i] is
-    // the exact original text of the entry shown at row i, used to activate
-    // by content rather than position (see file header). A placeholder row
-    // ("(clipboard history is empty)" / "(no matches)") has no corresponding
-    // entry here, so activateRow() on it is naturally a no-op (index out of
-    // range).
+    // Exact original text of each visible row, parallel to the GtkListBox
+    // rows, so activation can look an entry up by content rather than by
+    // position. Empty for a placeholder row, which cannot be activated.
     std::vector<std::string> g_rowRawContents;
 
-    size_t totalPages(size_t totalEntries)
-    {
-        // Ceiling division, clamped to at least 1 so an empty history still
-        // shows "Page 1 of 1" rather than "Page 1 of 0".
-        return std::max<size_t>(1, (totalEntries + kPageSize - 1) / kPageSize);
-    }
-
-    // Format one history entry for a list row. Embedded newlines are
-    // collapsed to a space so one entry never visually spans multiple rows;
-    // GtkLabel's ellipsize handles overly long single-line text.
-    std::string formatEntry(const ClipboardEntry &entry)
-    {
-        std::string collapsed;
-        collapsed.reserve(entry.content.size());
-        for (char c : entry.content)
-        {
-            collapsed += (c == '\n' || c == '\r') ? ' ' : c;
-        }
-        return collapsed;
-    }
 
     // Sends a system-wide Ctrl+V via XTestFakeKeyEvent, as if the user had
     // physically pressed it. Only called when g_xtestAvailable is true.
@@ -195,6 +166,12 @@ namespace
         }
 
         const std::string content = g_rowRawContents[static_cast<size_t>(index)];
+        if (content.empty())
+        {
+            // A placeholder row ("(no matches)" and friends) carries no
+            // content, so there is nothing to activate.
+            return;
+        }
 
         if (g_manager->pasteEntryByContent(content))
         {
@@ -242,22 +219,13 @@ namespace
         }
     }
 
-    // Switches page by `delta` (+1 = next, -1 = previous), clamped to
-    // [0, totalPages-1] — no wraparound. Only meaningful when not searching
-    // (see refreshHistory()); called while a search is active it still runs,
-    // but refreshHistory() ignores g_currentPage in that case, so it has no
-    // visible effect. Only ever invoked from on_listbox_key_press(), i.e.
-    // only while the list has keyboard focus, so re-focusing the (freshly
-    // recreated) selected row after refreshHistory() is always correct here.
+    // Switches page by `delta` (+1 = next, -1 = previous). Clamping and the
+    // no-wraparound rule live in PopupModel. Only ever invoked from
+    // on_listbox_key_press(), i.e. while the list has keyboard focus, so
+    // re-focusing the freshly recreated selected row afterwards is correct.
     void changePage(ClipboardManager &manager, int delta)
     {
-        auto entries = manager.history();
-        size_t pages = totalPages(entries.size());
-
-        std::ptrdiff_t next = static_cast<std::ptrdiff_t>(g_currentPage) + delta;
-        next = std::max<std::ptrdiff_t>(0, std::min(next, static_cast<std::ptrdiff_t>(pages) - 1));
-
-        g_currentPage = static_cast<size_t>(next);
+        g_model.changePage(manager, delta);
         refreshHistory(manager);
         focusSelectedRow();
     }
@@ -361,7 +329,7 @@ namespace
     void on_search_changed(GtkEditable *, gpointer)
     {
         const gchar *text = gtk_entry_get_text(GTK_ENTRY(g_searchEntry));
-        g_searchQuery = (text != nullptr) ? text : "";
+        g_model.setQuery((text != nullptr) ? text : "");
         if (g_manager != nullptr)
         {
             refreshHistory(*g_manager);
@@ -413,15 +381,10 @@ namespace
         return FALSE;
     }
 
-    // Re-reads history/search results from the manager and refreshes the
-    // list, updates the status label, and pre-selects the first row so arrow
-    // keys/Enter work immediately without requiring an initial click. Called
-    // whenever the displayed content should change: a fresh open, after
-    // Left/Right switches pages, or after the search query changes.
-    //
-    // When g_searchQuery is non-empty, shows ALL matches (via
-    // ClipboardManager::search()) in one scrollable list — no pagination.
-    // When empty, shows the current page of the full history.
+    // Rebuilds the list and status label from PopupModel's current view, and
+    // pre-selects the first row so arrow keys/Enter work immediately without
+    // requiring an initial click. Called whenever the displayed content should
+    // change: a fresh open, a page change, or an edited search query.
     void refreshHistory(ClipboardManager &manager)
     {
         // Clear any existing rows before rebuilding.
@@ -431,55 +394,19 @@ namespace
             gtk_widget_destroy(GTK_WIDGET(iter->data));
         }
         g_list_free(children);
+
+        const PopupModel::View view = g_model.build(manager);
+
         g_rowRawContents.clear();
-
-        std::string statusText;
-
-        if (!g_searchQuery.empty())
+        g_rowRawContents.reserve(view.rows.size());
+        for (const PopupModel::Row &row : view.rows)
         {
-            auto results = manager.search(g_searchQuery); // unordered by position, no cap
-
-            if (results.empty())
-            {
-                addRow("(no matches)");
-            }
-            else
-            {
-                for (const auto &entry : results)
-                {
-                    addRow(formatEntry(entry));
-                    g_rowRawContents.push_back(entry.content);
-                }
-            }
-
-            statusText = std::to_string(results.size()) + (results.size() == 1 ? " match" : " matches");
-        }
-        else
-        {
-            auto entries = manager.history(); // newest first (MRU)
-            size_t pages = totalPages(entries.size());
-
-            if (entries.empty())
-            {
-                addRow("(clipboard history is empty)");
-            }
-            else
-            {
-                size_t offset = g_currentPage * kPageSize;
-                size_t end = std::min(offset + kPageSize, entries.size());
-                for (size_t i = offset; i < end; ++i)
-                {
-                    addRow(formatEntry(entries[i]));
-                    g_rowRawContents.push_back(entries[i].content);
-                }
-            }
-
-            statusText = "Page " + std::to_string(g_currentPage + 1) + " of " +
-                         std::to_string(pages) + "  (← / →)";
+            addRow(row.display);
+            g_rowRawContents.push_back(row.content);
         }
 
         gtk_widget_show_all(g_listBox);
-        gtk_label_set_text(GTK_LABEL(g_statusLabel), statusText.c_str());
+        gtk_label_set_text(GTK_LABEL(g_statusLabel), view.statusText.c_str());
 
         GtkListBoxRow *firstRow = gtk_list_box_get_row_at_index(GTK_LIST_BOX(g_listBox), 0);
         if (firstRow != nullptr)
@@ -579,8 +506,7 @@ void PopupWindow::toggle(ClipboardManager &manager)
     }
     else
     {
-        g_currentPage = 0;    // every fresh open starts on page 1
-        g_searchQuery.clear(); // ...and with no active search query
+        g_model.reset(); // every fresh open starts on page 1, with no query
         gtk_entry_set_text(GTK_ENTRY(g_searchEntry), "");
 
         refreshHistory(manager);

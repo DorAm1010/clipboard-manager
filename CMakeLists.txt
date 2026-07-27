@@ -25,6 +25,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # executables link the same compiled objects (compile once, reuse).
 set(CORE_SOURCES
     src/ClipboardManager.cpp
+    src/PopupModel.cpp
     src/platform/paths.cpp
 )
 
@@ -200,3 +201,13 @@ target_compile_options(paste_entry_by_content_test PRIVATE ${PROJECT_WARNINGS})
 
 add_test(NAME paste_entry_by_content COMMAND paste_entry_by_content_test)
 set_tests_properties(paste_entry_by_content PROPERTIES TIMEOUT 30)
+
+# PopupModel holds the popup's pagination/search behaviour, which is shared by
+# all three window backends. Testing it here covers that logic on every
+# platform without needing a GUI.
+add_executable(popup_model_test tests/popup_model_test.cpp)
+target_link_libraries(popup_model_test PRIVATE clipboard_core)
+target_compile_options(popup_model_test PRIVATE ${PROJECT_WARNINGS})
+
+add_test(NAME popup_model COMMAND popup_model_test)
+set_tests_properties(popup_model PROPERTIES TIMEOUT 30)

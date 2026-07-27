@@ -69,6 +69,7 @@
  */
 
 #include "window.h"
+#include "PopupModel.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -99,40 +100,19 @@ namespace
     // pattern g_hotkeyManager/g_manager use in the other platforms' files.
     ClipboardManager *g_manager = nullptr;
 
-    // Entries shown per page, and which page (0-based) is currently
-    // displayed: 10 per page, 5 pages, 50 entries max. Only meaningful when
-    // g_searchQuery is empty.
-    constexpr size_t kPageSize = 10;
-    size_t g_currentPage = 0;
+    // Pagination and search state, plus the row/status content derived from
+    // it. Shared with the macOS and Linux backends — see PopupModel.
+    //
+    // The page-navigation hint is ASCII here, unlike the arrow glyphs the
+    // other backends use, to avoid depending on the STATIC control's font
+    // covering U+2190/U+2192.
+    PopupModel g_model{"  (<- / ->)"};
 
-    // Current search box text, kept in sync via EN_CHANGE. Empty means "not
-    // searching" — show the paginated full history instead.
-    std::string g_searchQuery;
-
-    // Parallel array to the visible LISTBOX rows: g_rowRawContents[i] is the
-    // exact original text of the entry shown at row i, used to activate by
-    // content rather than position (see file header). A placeholder row
-    // ("(clipboard history is empty)" / "(no matches)") has no corresponding
-    // entry here, so activateRow() on it is naturally a no-op.
+    // Exact original text of each visible row, parallel to the LISTBOX rows,
+    // so activation can look an entry up by content rather than by position.
+    // Empty for a placeholder row, which cannot be activated.
     std::vector<std::string> g_rowRawContents;
 
-    size_t totalPages(size_t totalEntries)
-    {
-        return std::max<size_t>(1, (totalEntries + kPageSize - 1) / kPageSize);
-    }
-
-    // Format one history entry for a list row. Embedded newlines are
-    // collapsed to a space so one entry never visually spans multiple rows.
-    std::string formatEntry(const ClipboardEntry &entry)
-    {
-        std::string collapsed;
-        collapsed.reserve(entry.content.size());
-        for (char c : entry.content)
-        {
-            collapsed += (c == '\n' || c == '\r') ? ' ' : c;
-        }
-        return collapsed;
-    }
 
     // UTF-8 -> UTF-16 conversion, needed everywhere Win32's wide ("W") APIs
     // are used, since the rest of this project works in UTF-8 std::string.
@@ -199,6 +179,12 @@ namespace
         }
 
         const std::string content = g_rowRawContents[static_cast<size_t>(index)];
+        if (content.empty())
+        {
+            // A placeholder row ("(no matches)" and friends) carries no
+            // content, so there is nothing to activate.
+            return;
+        }
 
         if (g_manager->pasteEntryByContent(content))
         {
@@ -221,18 +207,12 @@ namespace
 
     void refreshHistory(ClipboardManager &manager);
 
-    // Switches page by `delta` (+1 = next, -1 = previous), clamped to
-    // [0, totalPages-1] — no wraparound. Only ever invoked while the
+    // Switches page by `delta` (+1 = next, -1 = previous). Clamping and the
+    // no-wraparound rule live in PopupModel. Only ever invoked while the
     // LISTBOX has keyboard focus (see ListBoxSubclassProc).
     void changePage(ClipboardManager &manager, int delta)
     {
-        auto entries = manager.history();
-        size_t pages = totalPages(entries.size());
-
-        std::ptrdiff_t next = static_cast<std::ptrdiff_t>(g_currentPage) + delta;
-        next = std::max<std::ptrdiff_t>(0, std::min(next, static_cast<std::ptrdiff_t>(pages) - 1));
-
-        g_currentPage = static_cast<size_t>(next);
+        g_model.changePage(manager, delta);
         refreshHistory(manager);
     }
 
@@ -361,7 +341,7 @@ namespace
             {
                 wchar_t buffer[1024];
                 GetWindowTextW(g_searchEdit, buffer, static_cast<int>(std::size(buffer)));
-                g_searchQuery = toUtf8(buffer);
+                g_model.setQuery(toUtf8(buffer));
                 if (g_manager != nullptr)
                 {
                     refreshHistory(*g_manager);
@@ -468,54 +448,18 @@ namespace
     void refreshHistory(ClipboardManager &manager)
     {
         SendMessageW(g_listBox, LB_RESETCONTENT, 0, 0);
+
+        const PopupModel::View view = g_model.build(manager);
+
         g_rowRawContents.clear();
-
-        std::string statusText;
-
-        if (!g_searchQuery.empty())
+        g_rowRawContents.reserve(view.rows.size());
+        for (const PopupModel::Row &row : view.rows)
         {
-            auto results = manager.search(g_searchQuery); // unordered by position, no cap
-
-            if (results.empty())
-            {
-                addRow("(no matches)");
-            }
-            else
-            {
-                for (const auto &entry : results)
-                {
-                    addRow(formatEntry(entry));
-                    g_rowRawContents.push_back(entry.content);
-                }
-            }
-
-            statusText = std::to_string(results.size()) + (results.size() == 1 ? " match" : " matches");
-        }
-        else
-        {
-            auto entries = manager.history(); // newest first (MRU)
-            size_t pages = totalPages(entries.size());
-
-            if (entries.empty())
-            {
-                addRow("(clipboard history is empty)");
-            }
-            else
-            {
-                size_t offset = g_currentPage * kPageSize;
-                size_t end = std::min(offset + kPageSize, entries.size());
-                for (size_t i = offset; i < end; ++i)
-                {
-                    addRow(formatEntry(entries[i]));
-                    g_rowRawContents.push_back(entries[i].content);
-                }
-            }
-
-            statusText = "Page " + std::to_string(g_currentPage + 1) + " of " +
-                         std::to_string(pages) + "  (<- / ->)";
+            addRow(row.display);
+            g_rowRawContents.push_back(row.content);
         }
 
-        SetWindowTextW(g_statusLabel, toWide(statusText).c_str());
+        SetWindowTextW(g_statusLabel, toWide(view.statusText).c_str());
         SendMessageW(g_listBox, LB_SETCURSEL, 0, 0);
     }
 }
@@ -545,8 +489,7 @@ void PopupWindow::toggle(ClipboardManager &manager)
     }
     else
     {
-        g_currentPage = 0;    // every fresh open starts on page 1
-        g_searchQuery.clear(); // ...and with no active search query
+        g_model.reset(); // every fresh open starts on page 1, with no query
         SetWindowTextW(g_searchEdit, L"");
 
         refreshHistory(manager);

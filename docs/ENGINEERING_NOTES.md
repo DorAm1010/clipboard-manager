@@ -289,6 +289,37 @@ the re-exec, answers over IPC, and stops cleanly.
 
 ---
 
+## Architecture
+
+### The popup's behaviour lives in PopupModel, not in the backends
+
+Pagination, live search, status text, placeholder rows and newline collapsing
+were originally implemented separately in each of the three window backends —
+`totalPages()` was character-identical between the Linux and Windows copies.
+Three implementations of one behaviour meant three chances to drift, and the
+logic could only be exercised by opening the popup by hand on each OS.
+
+It now lives in `PopupModel`, which holds the view state (current page,
+current query) and turns a `ClipboardManager` into a ready-to-render `View`.
+The backends keep only widget construction and event plumbing. Because the
+model touches no UI toolkit, `tests/popup_model_test.cpp` covers that
+behaviour on every platform without a GUI.
+
+Two deliberate details:
+
+- The page-navigation hint ("  (← / →)") is passed in by each backend rather
+  than baked into the model. Windows uses an ASCII "  (<- / ->)" to avoid
+  depending on the STATIC control's font covering U+2190/U+2192, and that
+  difference predates the refactor — it was preserved rather than silently
+  unified.
+- A placeholder row ("(no matches)", "(clipboard history is empty)") is
+  represented by an empty `Row::content`. Real entries can never be empty,
+  because the poll loop never stores empty clipboard content, so an empty
+  value unambiguously means "nothing to activate". Each backend guards on it
+  before calling `pasteEntryByContent()`.
+
+---
+
 ## Local development
 
 ### Docker bind mounts from macOS `/tmp`

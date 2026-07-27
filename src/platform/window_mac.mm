@@ -84,6 +84,7 @@
  */
 
 #include "window.h"
+#include "PopupModel.h"
 
 #import <Cocoa/Cocoa.h>
 #include <ApplicationServices/ApplicationServices.h> // AXIsProcessTrustedWithOptions, CGEventPost
@@ -117,41 +118,9 @@ namespace
     // hotkey_mac.mm — is required here too).
     ClipboardManager *g_manager = nullptr;
 
-    // Entries shown per page, and which page (0-based) is currently
-    // displayed: 10 per page, 5 pages, 50 entries max (the cap comes from
-    // ClipboardManager(50, 500) in main.cpp). Only meaningful when
-    // g_searchQuery is empty — see refreshHistory().
-    constexpr size_t kPageSize = 10;
-    size_t g_currentPage = 0;
-
-    // Current search field text, kept in sync via CBMSearchFieldDelegate's
-    // controlTextDidChange:. Empty means "not searching" — show the
-    // paginated full history instead of search results.
-    std::string g_searchQuery;
-
-    size_t totalPages(size_t totalEntries)
-    {
-        // Ceiling division, clamped to at least 1 so an empty history still
-        // shows "Page 1 of 1" rather than "Page 1 of 0".
-        return std::max<size_t>(1, (totalEntries + kPageSize - 1) / kPageSize);
-    }
-
-    // Format one history entry for a table row. AppKit truncates long text
-    // itself via the column's line-break mode, so — unlike the CLI's
-    // truncate() — no manual byte-truncation is needed here. Embedded
-    // newlines are still collapsed so one entry never visually spans
-    // multiple rows.
-    NSString *formatEntry(const ClipboardEntry &entry)
-    {
-        std::string collapsed;
-        collapsed.reserve(entry.content.size());
-        for (char c : entry.content)
-        {
-            collapsed += (c == '\n' || c == '\r') ? ' ' : c;
-        }
-
-        return [NSString stringWithUTF8String:collapsed.c_str()];
-    }
+    // Pagination and search state, plus the row/status content derived from
+    // it. Shared with the Linux and Windows backends — see PopupModel.
+    PopupModel g_model{"  (\u2190 / \u2192)"};
 
     // Forward declaration; defined after getOrCreatePanel() below, but
     // referenced by the ObjC classes' @implementation blocks (which appear
@@ -188,12 +157,16 @@ namespace
     {
         if (row < 0 || g_manager == nullptr || (NSUInteger)row >= rawContents.count)
         {
-            // Includes the "(clipboard history is empty)" / "(no matches)"
-            // placeholder rows, which have no corresponding rawContents entry.
             return;
         }
 
         std::string content([rawContents[(NSUInteger)row] UTF8String]);
+        if (content.empty())
+        {
+            // A placeholder row ("(no matches)" and friends) carries no
+            // content, so there is nothing to activate.
+            return;
+        }
 
         if (g_manager->pasteEntryByContent(content))
         {
@@ -232,23 +205,11 @@ namespace
     // this file (see the second anonymous-namespace block).
     void activateSelectedRow();
 
-    // Switches page by `delta` (+1 = next, -1 = previous), clamped to
-    // [0, totalPages-1] — no wraparound, since jumping from the last page
-    // straight back to the first (or vice versa) is more likely to confuse
-    // than help. Only meaningful when not searching (see refreshHistory());
-    // called while a search is active it still runs, but refreshHistory()
-    // ignores g_currentPage in that case, so it has no visible effect.
+    // Switches page by `delta` (+1 = next, -1 = previous). Clamping and the
+    // no-wraparound rule live in PopupModel.
     void changePage(ClipboardManager &manager, int delta)
     {
-        auto entries = manager.history();
-        size_t pages = totalPages(entries.size());
-
-        // Signed arithmetic so a -1 delta from page 0 doesn't wrap around
-        // through size_t's unsigned range.
-        std::ptrdiff_t next = static_cast<std::ptrdiff_t>(g_currentPage) + delta;
-        next = std::max<std::ptrdiff_t>(0, std::min(next, static_cast<std::ptrdiff_t>(pages) - 1));
-
-        g_currentPage = static_cast<size_t>(next);
+        g_model.changePage(manager, delta);
         refreshHistory(manager);
     }
 }
@@ -381,7 +342,7 @@ namespace
 - (void)controlTextDidChange:(NSNotification *)notification
 {
     NSTextField *field = notification.object;
-    g_searchQuery = std::string([[field stringValue] UTF8String]);
+    g_model.setQuery(std::string([[field stringValue] UTF8String]));
     if (g_manager != nullptr)
     {
         refreshHistory(*g_manager);
@@ -548,65 +509,20 @@ namespace
         return g_panel;
     }
 
-    // Re-reads history/search results from the manager and refreshes the
-    // table, updates the status label, and pre-selects the first row so
-    // arrow keys / Enter work immediately without requiring an initial
-    // click. Called whenever the displayed content should change: a fresh
-    // open, after Left/Right switches pages, or after the search query
-    // changes.
-    //
-    // When g_searchQuery is non-empty, shows ALL matches (via
-    // ClipboardManager::search()) in one scrollable list — no pagination.
-    // When empty, shows the current page of the full history, exactly as in
-    // the pre-search-bar behavior.
+    // Rebuilds the table and status label from PopupModel's current view, and
+    // pre-selects the first row so arrow keys / Enter work immediately without
+    // requiring an initial click. Called whenever the displayed content should
+    // change: a fresh open, a page change, or an edited search query.
     void refreshHistory(ClipboardManager &manager)
     {
-        NSMutableArray<NSString *> *rows = [NSMutableArray array];
-        NSMutableArray<NSString *> *rawContents = [NSMutableArray array];
-        NSString *statusText;
+        const PopupModel::View view = g_model.build(manager);
 
-        if (!g_searchQuery.empty())
+        NSMutableArray<NSString *> *rows = [NSMutableArray arrayWithCapacity:view.rows.size()];
+        NSMutableArray<NSString *> *rawContents = [NSMutableArray arrayWithCapacity:view.rows.size()];
+        for (const PopupModel::Row &row : view.rows)
         {
-            auto results = manager.search(g_searchQuery); // std::vector<ClipboardEntry>, unordered by position, no cap
-
-            if (results.empty())
-            {
-                [rows addObject:@"(no matches)"];
-            }
-            else
-            {
-                for (const auto &entry : results)
-                {
-                    [rows addObject:formatEntry(entry)];
-                    [rawContents addObject:[NSString stringWithUTF8String:entry.content.c_str()]];
-                }
-            }
-
-            statusText = [NSString stringWithFormat:@"%zu match%s",
-                                                     results.size(), results.size() == 1 ? "" : "es"];
-        }
-        else
-        {
-            auto entries = manager.history(); // std::deque<ClipboardEntry>, newest first (MRU)
-            size_t pages = totalPages(entries.size());
-
-            if (entries.empty())
-            {
-                [rows addObject:@"(clipboard history is empty)"];
-            }
-            else
-            {
-                size_t offset = g_currentPage * kPageSize;
-                size_t end = std::min(offset + kPageSize, entries.size());
-                for (size_t i = offset; i < end; ++i)
-                {
-                    [rows addObject:formatEntry(entries[i])];
-                    [rawContents addObject:[NSString stringWithUTF8String:entries[i].content.c_str()]];
-                }
-            }
-
-            statusText = [NSString stringWithFormat:@"Page %zu of %zu  (← / →)",
-                                                     g_currentPage + 1, pages];
+            [rows addObject:[NSString stringWithUTF8String:row.display.c_str()]];
+            [rawContents addObject:[NSString stringWithUTF8String:row.content.c_str()]];
         }
 
         [g_dataSource setRows:rows];
@@ -614,7 +530,7 @@ namespace
         [g_tableView reloadData];
         [g_tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0]
                  byExtendingSelection:NO];
-        [g_statusLabel setStringValue:statusText];
+        [g_statusLabel setStringValue:[NSString stringWithUTF8String:view.statusText.c_str()]];
     }
 }
 
@@ -630,8 +546,7 @@ void PopupWindow::toggle(ClipboardManager &manager)
     }
     else
     {
-        g_currentPage = 0;   // every fresh open starts on page 1
-        g_searchQuery.clear(); // ...and with no active search query
+        g_model.reset(); // every fresh open starts on page 1, with no query
         [g_searchField setStringValue:@""];
 
         refreshHistory(manager);
