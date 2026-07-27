@@ -105,7 +105,7 @@ public:
      * at least signalled to exit. The caller is still responsible for joining
      * the thread before the ClipboardManager object goes out of scope.
      */
-    ~ClipboardManager();
+    virtual ~ClipboardManager();
 
     /**
      * @brief Register a callback invoked each time a new entry is captured.
@@ -240,7 +240,20 @@ public:
      */
     bool isRunning() const { return m_running.load(); }
 
-private:
+protected:
+    // ─── Clipboard access seam ───────────────────────────────────────────
+    //
+    // These are the only two functions that touch the real system clipboard.
+    // They are virtual so tests can subclass ClipboardManager and substitute
+    // an in-memory clipboard: exercising history logic against the live
+    // clipboard makes tests destructive (they overwrite whatever the user has
+    // copied) and, on Linux, prone to hanging, because writing goes through
+    // `xclip`, which forks a process that holds the selection until another
+    // application claims it.
+    //
+    // Not called from the constructor or destructor, so virtual dispatch is
+    // always safe here.
+
     /**
      * @brief Read the current plain-text content of the system clipboard.
      *
@@ -253,14 +266,16 @@ private:
      * @return The clipboard text, or an empty string if the clipboard holds
      *         non-text data, is empty, or cannot be read.
      */
-    std::string readClipboard();
+    virtual std::string readClipboard();
 
     /**
      * @brief Write text to the system clipboard.
      *
      * @param text  The text to write to the clipboard.
      */
-    void writeClipboard(const std::string &text);
+    virtual void writeClipboard(const std::string &text);
+
+private:
 
     /// Mutex to protect access to the history and last-seen values.
     /// This is needed because `history()` and `clearHistory()` can be called

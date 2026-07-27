@@ -14,11 +14,14 @@
 // real history.txt on disk would produce — so none of this needs the
 // background poller thread or a running daemon at all.
 //
-// NOTE: pasteEntryByContent() calls writeClipboard() internally, so running
-// this test DOES overwrite whatever is currently on the real system
-// clipboard (there is no dependency-injection seam to mock it out). Harmless
-// on CI (ephemeral runners) and in practice for a local run, but worth
-// knowing before wondering why your clipboard changed after `ctest`.
+// The clipboard itself is substituted via ClipboardManager's protected
+// readClipboard()/writeClipboard() seam (see FakeClipboardManager below), so
+// this test neither reads nor writes the real system clipboard. That keeps it
+// non-destructive — it used to overwrite whatever the user had copied — and
+// keeps it from hanging on Linux, where writing shells out to `xclip`, which
+// forks a process that holds the selection until another application claims
+// it. The substitution also lets the test assert what was written, which was
+// previously unobservable.
 
 #include "ClipboardManager.h"
 
@@ -30,6 +33,30 @@
 
 namespace
 {
+    /// ClipboardManager with the system clipboard replaced by a plain string.
+    class FakeClipboardManager : public ClipboardManager
+    {
+    public:
+        using ClipboardManager::ClipboardManager;
+
+        /// What the manager last wrote, for assertions.
+        const std::string &clipboardContent() const { return m_clipboard; }
+        int writeCount() const { return m_writeCount; }
+
+    protected:
+        std::string readClipboard() override { return m_clipboard; }
+
+        void writeClipboard(const std::string &text) override
+        {
+            m_clipboard = text;
+            ++m_writeCount;
+        }
+
+    private:
+        std::string m_clipboard;
+        int m_writeCount = 0;
+    };
+
     int g_failures = 0;
 
     void check(bool condition, const std::string &description)
@@ -67,7 +94,7 @@ int main()
         (std::filesystem::temp_directory_path() / "paste_entry_by_content_test_history.txt").string();
     writeTempHistoryFile(tempPath);
 
-    ClipboardManager manager(/*maxHistory=*/50, /*pollIntervalMs=*/500);
+    FakeClipboardManager manager(/*maxHistory=*/50, /*pollIntervalMs=*/500);
     manager.loadHistory(tempPath);
 
     // Sanity-check the seed loaded in the expected order before testing
@@ -97,6 +124,10 @@ int main()
             check(entries[1].content == "charlie", "charlie now second");
             check(entries[2].content == "bravo", "bravo now third");
         }
+
+        check(manager.clipboardContent() == "alpha",
+              "the promoted entry was written to the clipboard");
+        check(manager.writeCount() == 1, "exactly one clipboard write per paste");
     }
 
     // Pasting the same (now-front) entry again should be a harmless no-op —
@@ -117,6 +148,9 @@ int main()
     {
         bool ok = manager.pasteEntryByContent("does-not-exist");
         check(!ok, "pasting nonexistent content fails (returns false)");
+
+        check(manager.clipboardContent() == "alpha",
+              "a failed paste leaves the clipboard untouched");
 
         auto entries = manager.history();
         check(entries.size() == 3, "history unchanged after a failed paste");

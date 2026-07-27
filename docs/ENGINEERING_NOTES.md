@@ -287,6 +287,31 @@ deliberately, so the live daemon and that command can never disagree.
 
 ## Testing and CI
 
+### Tests substitute the clipboard rather than using the real one
+
+`ClipboardManager::readClipboard()` / `writeClipboard()` are `protected
+virtual` purely so tests can subclass and swap in an in-memory clipboard.
+
+Before that, `paste_entry_by_content_test` drove the real system clipboard,
+which caused two problems. It **overwrote whatever the user had copied** — its
+own header admitted this — and on Linux it made `ctest` **hang whenever a
+display was present**: writing shells out to `xclip`, which forks a process
+that holds the selection until another application claims it, so the test
+never exited and CTest timed it out.
+
+That trap was invisible in CI, which runs `ctest` with no `DISPLAY` (xclip
+fails fast), but would hit any developer running the suite on a real Linux
+desktop. Confirmed both ways in one container: without `DISPLAY` all suites
+passed in 0.5s; with `DISPLAY` set, `paste_entry_by_content` timed out.
+
+The seam also made the write observable, so the test now asserts *what* was
+put on the clipboard and that a failed paste writes nothing — neither of
+which was checkable before.
+
+`~ClipboardManager()` is virtual because the class is now a base. Neither
+seam function is called from the constructor or destructor, so virtual
+dispatch is always safe.
+
 ### `assert()` is compiled out in Release
 
 `CMAKE_BUILD_TYPE=Release` defines `NDEBUG`, which strips `assert()` — and
