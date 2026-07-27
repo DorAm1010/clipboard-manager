@@ -29,23 +29,25 @@ xterm -geometry 100x30+40+40 &
 echo "Starting a GTK paste-test window so you can see auto-paste land..."
 paste-target &
 
-# Use a friendlier hotkey for manual testing over VNC: Ctrl+Alt+V. The
-# project's default is Cmd+Shift+V (Super+Shift+V on Linux), but a genuine
-# Super keypress isn't reliably deliverable through every VNC client — macOS
-# Screen Sharing in particular doesn't consistently forward Command as Super
-# to a Linux VNC server. Ctrl+Alt+V is something any keyboard/VNC client
-# combination can send unambiguously. Edit this file and restart the
-# container to try a different combination.
+# Default to Ctrl+Alt+V rather than the project default Cmd+Shift+V: a genuine
+# Super keypress is not reliably deliverable through every VNC client, whereas
+# Ctrl+Alt+V any client can send unambiguously.
+#
+# Override without rebuilding:  docker run -e CBM_HOTKEY=ctrl+alt+f9 ...
+# Useful for checking whether a particular key actually reaches the X11 grab
+# when pressed for real, which synthesised input cannot always answer.
+CBM_HOTKEY="${CBM_HOTKEY:-ctrl+alt+v}"
+
 mkdir -p "$HOME/.local/share/clipboard-manager"
-cat > "$HOME/.local/share/clipboard-manager/config.txt" <<'EOF'
-hotkey=ctrl+alt+v
+cat > "$HOME/.local/share/clipboard-manager/config.txt" <<EOF
+hotkey=${CBM_HOTKEY}
 EOF
 
 # Seed a little history so the popup isn't empty the first time you open it.
-cat > "$HOME/.local/share/clipboard-manager/history.txt" <<'EOF'
+cat > "$HOME/.local/share/clipboard-manager/history.txt" <<EOF
 1700000003|this is a seeded test entry
 1700000002|copy anything in the xterm window to add more entries
-1700000001|press Ctrl+Alt+V to open the popup
+1700000001|press ${CBM_HOTKEY} to open the popup
 EOF
 
 echo "Starting VNC server on port 5900 (no password)..."
@@ -71,8 +73,8 @@ echo " (native Screen Sharing has a known compatibility hang with x11vnc on"
 echo " some setups — if it sticks on \"Connecting…\", use the noVNC link above"
 echo " instead rather than troubleshooting the native client.)"
 echo ""
-echo " Hotkey is Ctrl+Alt+V (not the project default Cmd+Shift+V — see"
-echo " this script's comment for why)."
+echo " Hotkey is ${CBM_HOTKEY} (override with -e CBM_HOTKEY=...; not the"
+echo " project default Cmd+Shift+V — see this script's comment for why)."
 echo "======================================================================"
 echo ""
 

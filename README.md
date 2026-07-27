@@ -187,6 +187,17 @@ without cluttering the code.
   real Linux machine — see that file's header comment for usage.
 - `docker/Dockerfile.linux-test` is the headless, scripted equivalent used in
   CI-style verification.
+- The GUI container's hotkey can be changed without rebuilding:
+
+  ```bash
+  docker run --rm -p 6080:6080 -e CBM_HOTKEY=ctrl+alt+f9 \
+      --name cbm-gui clipboard-manager-linux-gui
+  ```
+
+  Useful for checking whether a specific key reaches the X11 grab when
+  pressed for real. Note that synthesised input (xdotool) and a real keypress
+  forwarded over VNC do not always behave identically — see
+  `docs/ENGINEERING_NOTES.md` on F-keys.
 
 ## Contributing
 
