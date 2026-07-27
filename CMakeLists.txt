@@ -26,6 +26,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CORE_SOURCES
     src/ClipboardManager.cpp
     src/PopupModel.cpp
+    src/platform/hotkey_spec.cpp
     src/platform/paths.cpp
 )
 
@@ -211,3 +212,13 @@ target_compile_options(popup_model_test PRIVATE ${PROJECT_WARNINGS})
 
 add_test(NAME popup_model COMMAND popup_model_test)
 set_tests_properties(popup_model PROPERTIES TIMEOUT 30)
+
+# The hotkey spec parser defines what a config file means on every platform,
+# so its syntax and key names are pinned down by tests rather than rediscovered
+# per OS.
+add_executable(hotkey_spec_test tests/hotkey_spec_test.cpp)
+target_link_libraries(hotkey_spec_test PRIVATE clipboard_core)
+target_compile_options(hotkey_spec_test PRIVATE ${PROJECT_WARNINGS})
+
+add_test(NAME hotkey_spec COMMAND hotkey_spec_test)
+set_tests_properties(hotkey_spec PROPERTIES TIMEOUT 30)

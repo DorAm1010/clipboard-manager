@@ -85,9 +85,16 @@ hotkey=ctrl+alt+v
 ```
 
 Supported modifiers: `cmd`/`command` (Super/Windows key on Windows/Linux),
-`ctrl`/`control`, `alt`/`option`, `shift`. Supported keys: `a`-`z`, `0`-`9`,
-`space`. At least one modifier is required. Restart the daemon for changes to
-take effect.
+`ctrl`/`control`, `alt`/`option`, `shift`.
+
+Supported keys: `a`-`z`, `0`-`9`, `f1`-`f12`, `left`/`right`/`up`/`down`,
+`space`, `tab`, `return`, `escape`, `backspace`, `delete`, `home`, `end`,
+`pageup`, `pagedown`, `insert`. Aliases: `enter`, `esc`, `del`, `pgup`,
+`pgdn`, `ins`. Punctuation keys are not supported, since their codes vary by
+keyboard layout.
+
+The syntax is identical on all three platforms. At least one modifier is
+required. Restart the daemon for changes to take effect.
 
 To see which hotkey is actually in effect — and whether your config parsed:
 

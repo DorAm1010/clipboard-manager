@@ -7,6 +7,7 @@
 // hotkey_linux.cpp, hotkey_win.cpp).
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 #include "platform/hotkey.h"
+#include "platform/hotkey_spec.h"
 #endif
 
 #include <CLI/CLI.hpp>
@@ -510,9 +511,10 @@ int reportHotkeyConfig()
                   << "\" is not a hotkey this platform can use, so the default"
                      " is being used instead.\n"
                      "         A hotkey needs at least one modifier (cmd, ctrl,"
-                     " alt, shift) plus a\n"
-                     "         single letter, digit, or 'space' —"
-                     " for example: hotkey=ctrl+alt+v\n";
+                     " alt, shift) plus one key.\n"
+                     "         Supported keys: "
+                  << HotkeySpec::supportedKeysSummary() << "\n"
+                     "         For example: hotkey=ctrl+alt+v\n";
         return 1;
     }
 

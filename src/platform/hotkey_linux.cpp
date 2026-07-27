@@ -68,6 +68,7 @@
 #include "hotkey.h"
 #include "window.h"
 #include "platform/paths.h"
+#include "platform/hotkey_spec.h"
 
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -105,78 +106,78 @@ namespace
         return 0;
     }
 
-    // Converts a single lowercase letter/digit/space to its X11 KeySym via
-    // XStringToKeysym(), a general-purpose name lookup — unlike Carbon's
-    // virtual key codes, X11 keysym names for a-z/0-9 are just the character
-    // itself, so no hand-transcribed table is needed.
-    KeySym keysymForChar(char c)
-    {
-        if (c == ' ')
-        {
-            return XStringToKeysym("space");
-        }
-        const std::string name(1, c);
-        return XStringToKeysym(name.c_str());
-    }
-
-    // The combination used when the config file supplies none, or
-    // supplies one this platform cannot parse.
+    // The combination used when the config file supplies none, or supplies
+    // one this platform cannot express.
     const std::string kDefaultSpec = "cmd+shift+v";
 
-    struct HotkeySpec
+    // Translates a platform-neutral key (parsed by HotkeySpec) into an X11
+    // KeySym. Letters and digits map to their ASCII-valued keysyms; everything
+    // else uses the symbolic XK_* constants.
+    KeySym nativeKeySym(HotkeySpec::Key key)
     {
-        unsigned int modifiers = 0;
-        KeySym keysym = NoSymbol;
-    };
+        using K = HotkeySpec::Key;
 
-    // Parses a spec string like "cmd+shift+v" into an X11 modifier mask + a
-    // KeySym. Case-insensitive; the last recognized single-character token is
-    // treated as the key. Returns keysym == NoSymbol if the spec has no
-    // recognizable key, so the caller can detect and fall back to a default.
-    HotkeySpec parseHotkeySpec(const std::string &spec)
+        const int value = static_cast<int>(key);
+        if (value >= static_cast<int>(K::A) && value <= static_cast<int>(K::Z))
+        {
+            return XK_a + (value - static_cast<int>(K::A));
+        }
+        if (value >= static_cast<int>(K::Digit0) && value <= static_cast<int>(K::Digit9))
+        {
+            return XK_0 + (value - static_cast<int>(K::Digit0));
+        }
+
+        switch (key)
+        {
+        case K::F1: return XK_F1;
+        case K::F2: return XK_F2;
+        case K::F3: return XK_F3;
+        case K::F4: return XK_F4;
+        case K::F5: return XK_F5;
+        case K::F6: return XK_F6;
+        case K::F7: return XK_F7;
+        case K::F8: return XK_F8;
+        case K::F9: return XK_F9;
+        case K::F10: return XK_F10;
+        case K::F11: return XK_F11;
+        case K::F12: return XK_F12;
+
+        case K::Left: return XK_Left;
+        case K::Right: return XK_Right;
+        case K::Up: return XK_Up;
+        case K::Down: return XK_Down;
+
+        case K::Space: return XK_space;
+        case K::Tab: return XK_Tab;
+        case K::Return: return XK_Return;
+        case K::Escape: return XK_Escape;
+        case K::Backspace: return XK_BackSpace;
+        case K::Delete: return XK_Delete;
+        case K::Home: return XK_Home;
+        case K::End: return XK_End;
+        case K::PageUp: return XK_Page_Up;
+        case K::PageDown: return XK_Page_Down;
+        case K::Insert: return XK_Insert;
+
+        default: return NoSymbol;
+        }
+    }
+
+    unsigned int nativeModifiers(unsigned modifiers)
     {
-        HotkeySpec result;
+        unsigned int mask = 0;
+        // X11 has no Command key; Mod4 is Super/Meta, the closest equivalent.
+        if (modifiers & HotkeySpec::ModCmd) mask |= Mod4Mask;
+        if (modifiers & HotkeySpec::ModCtrl) mask |= ControlMask;
+        if (modifiers & HotkeySpec::ModAlt) mask |= Mod1Mask;
+        if (modifiers & HotkeySpec::ModShift) mask |= ShiftMask;
+        return mask;
+    }
 
-        std::string lower = spec;
-        for (char &c : lower)
-        {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-
-        std::istringstream iss(lower);
-        std::vector<std::string> tokens;
-        std::string token;
-        while (std::getline(iss, token, '+'))
-        {
-            tokens.push_back(token);
-        }
-
-        for (const auto &t : tokens)
-        {
-            if (t == "cmd" || t == "command" || t == "super" || t == "meta" || t == "win")
-                result.modifiers |= Mod4Mask;
-            else if (t == "shift")
-                result.modifiers |= ShiftMask;
-            else if (t == "option" || t == "alt")
-                result.modifiers |= Mod1Mask;
-            else if (t == "ctrl" || t == "control")
-                result.modifiers |= ControlMask;
-            else if (t == "space")
-                result.keysym = XK_space;
-            else if (t.size() == 1)
-            {
-                KeySym ks = keysymForChar(t[0]);
-                if (ks != NoSymbol)
-                {
-                    result.keysym = ks;
-                }
-            }
-            // Unrecognized multi-character tokens (typos, unsupported key
-            // names) are silently skipped; an invalid overall spec is caught
-            // by the caller checking keysym/modifiers afterward.
-        }
-
-        return result;
+    // True when the spec parses AND names a key this platform can express.
+    bool specIsUsable(const HotkeySpec::Parsed &parsed)
+    {
+        return parsed.isValid() && nativeKeySym(parsed.key) != NoSymbol;
     }
 
     // Finds which modifier mask bit X11 has assigned to NumLock on this
@@ -226,8 +227,7 @@ Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
     status.configFileProvidedSpec = (fromFile != sentinel);
     status.requestedSpec = status.configFileProvidedSpec ? fromFile : kDefaultSpec;
 
-    const HotkeySpec parsed = parseHotkeySpec(status.requestedSpec);
-    status.requestedSpecIsValid = !(parsed.keysym == NoSymbol || parsed.modifiers == 0);
+    status.requestedSpecIsValid = specIsUsable(HotkeySpec::parse(status.requestedSpec));
     status.effectiveSpec = status.requestedSpecIsValid ? status.requestedSpec : kDefaultSpec;
 
     return status;
@@ -263,17 +263,18 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
     }
 
     std::string spec = getConfiguredHotkeySpec(kDefaultSpec);
-    HotkeySpec parsed = parseHotkeySpec(spec);
+    HotkeySpec::Parsed parsed = HotkeySpec::parse(spec);
 
-    if (parsed.keysym == NoSymbol || parsed.modifiers == 0)
+    if (!specIsUsable(parsed))
     {
-        std::cerr << "[Hotkey] Invalid or unparseable hotkey config \"" << spec
+        std::cerr << "[Hotkey] Invalid or unusable hotkey config \"" << spec
                   << "\" — falling back to the default (" << kDefaultSpec << ").\n";
         spec = kDefaultSpec;
-        parsed = parseHotkeySpec(spec);
+        parsed = HotkeySpec::parse(spec);
     }
 
-    KeyCode keycode = XKeysymToKeycode(display, parsed.keysym);
+    const unsigned int nativeMods = nativeModifiers(parsed.modifiers);
+    KeyCode keycode = XKeysymToKeycode(display, nativeKeySym(parsed.key));
     if (keycode == 0)
     {
         std::cerr << "[Hotkey] Could not map hotkey \"" << spec << "\" to a keycode on "
@@ -295,7 +296,7 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
     XErrorHandler previousHandler = XSetErrorHandler(hotkeyErrorHandler);
     for (unsigned int ignored : ignoredMasks)
     {
-        XGrabKey(display, keycode, parsed.modifiers | ignored, root,
+        XGrabKey(display, keycode, nativeMods | ignored, root,
                  False, GrabModeAsync, GrabModeAsync);
     }
     // XGrabKey is asynchronous — a rejected grab arrives as an X error event,
@@ -335,7 +336,7 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
                 // of, so the comparison below only looks at the modifiers the
                 // user actually configured.
                 const unsigned int relevantMods = event.xkey.state & ~(LockMask | numLock);
-                if (event.xkey.keycode == keycode && relevantMods == parsed.modifiers)
+                if (event.xkey.keycode == keycode && relevantMods == nativeMods)
                 {
                     std::cout << "[Hotkey] " << spec << " pressed! Toggling popup...\n"
                               << std::flush;
@@ -383,7 +384,7 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
 
     for (unsigned int ignored : ignoredMasks)
     {
-        XUngrabKey(display, keycode, parsed.modifiers | ignored, root);
+        XUngrabKey(display, keycode, nativeMods | ignored, root);
     }
     XCloseDisplay(display);
 }

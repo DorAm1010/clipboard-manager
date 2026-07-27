@@ -26,12 +26,11 @@
  * handler) to unblock it.
  *
  * Configurable hotkey: the combination is read from the user config file (see
- * paths.h's getConfiguredHotkeySpec()) as a spec string like "cmd+shift+v".
- * parseHotkeySpec() turns that into Carbon's modifier mask plus virtual key
- * code. Supported modifiers: cmd/command, shift, option/alt, ctrl/control.
- * Supported keys: a-z, 0-9 and space — a bounded set covering realistic
- * choices without an exhaustive virtual-keycode table. An unparseable or
- * missing spec falls back to the default with a logged warning.
+ * paths.h's getConfiguredHotkeySpec()) and parsed by the shared HotkeySpec
+ * parser, so every platform accepts exactly the same syntax and key names.
+ * This file only maps the resulting platform-neutral key to a Carbon virtual
+ * key code. An unparseable spec, or one naming a key macOS cannot express,
+ * falls back to the default with a logged warning.
  *
  * See docs/ENGINEERING_NOTES.md for the reasoning behind these choices.
  */
@@ -39,6 +38,7 @@
 #include "hotkey.h"
 #include "window.h"
 #include "platform/paths.h"
+#include "platform/hotkey_spec.h"
 
 #import <Cocoa/Cocoa.h>
 #include <Carbon/Carbon.h>
@@ -68,116 +68,117 @@ namespace
     ClipboardManager *g_hotkeyManager = nullptr;
 
     // A human-readable version of the currently-registered hotkey, purely for
-    // the startup log line — set once by parseHotkeySpec()'s caller.
+    // the startup log line — set once when the hotkey is registered.
     std::string g_hotkeyDisplayName;
 
-    // Maps a single lowercase letter/digit/space to its Carbon virtual key
-    // code, using the SYMBOLIC kVK_* constants (not hand-transcribed hex
-    // values, which would risk a silent transcription error the compiler
-    // can't catch). Returns -1 for anything outside the supported set.
-    int virtualKeyCodeForChar(char c)
-    {
-        switch (c)
-        {
-        case 'a': return kVK_ANSI_A;
-        case 'b': return kVK_ANSI_B;
-        case 'c': return kVK_ANSI_C;
-        case 'd': return kVK_ANSI_D;
-        case 'e': return kVK_ANSI_E;
-        case 'f': return kVK_ANSI_F;
-        case 'g': return kVK_ANSI_G;
-        case 'h': return kVK_ANSI_H;
-        case 'i': return kVK_ANSI_I;
-        case 'j': return kVK_ANSI_J;
-        case 'k': return kVK_ANSI_K;
-        case 'l': return kVK_ANSI_L;
-        case 'm': return kVK_ANSI_M;
-        case 'n': return kVK_ANSI_N;
-        case 'o': return kVK_ANSI_O;
-        case 'p': return kVK_ANSI_P;
-        case 'q': return kVK_ANSI_Q;
-        case 'r': return kVK_ANSI_R;
-        case 's': return kVK_ANSI_S;
-        case 't': return kVK_ANSI_T;
-        case 'u': return kVK_ANSI_U;
-        case 'v': return kVK_ANSI_V;
-        case 'w': return kVK_ANSI_W;
-        case 'x': return kVK_ANSI_X;
-        case 'y': return kVK_ANSI_Y;
-        case 'z': return kVK_ANSI_Z;
-        case '0': return kVK_ANSI_0;
-        case '1': return kVK_ANSI_1;
-        case '2': return kVK_ANSI_2;
-        case '3': return kVK_ANSI_3;
-        case '4': return kVK_ANSI_4;
-        case '5': return kVK_ANSI_5;
-        case '6': return kVK_ANSI_6;
-        case '7': return kVK_ANSI_7;
-        case '8': return kVK_ANSI_8;
-        case '9': return kVK_ANSI_9;
-        case ' ': return kVK_Space;
-        default: return -1;
-        }
-    }
-
-    // The combination used when the config file supplies none, or
-    // supplies one this platform cannot parse.
+    // The combination used when the config file supplies none, or supplies
+    // one this platform cannot express.
     const std::string kDefaultSpec = "cmd+shift+v";
 
-    struct HotkeySpec
+    // Translates a platform-neutral key (parsed by HotkeySpec) into Carbon's
+    // virtual key code, using the symbolic kVK_* constants rather than
+    // hand-transcribed numbers. Carbon's codes are not contiguous — kVK_ANSI_A
+    // is 0 while kVK_ANSI_B is 11 — so this has to be an explicit mapping.
+    // Returns -1 for a key this platform cannot express.
+    int nativeKeyCode(HotkeySpec::Key key)
     {
-        UInt32 modifiers = 0;
-        int keyCode = -1;
-    };
+        using K = HotkeySpec::Key;
+        switch (key)
+        {
+        case K::A: return kVK_ANSI_A;
+        case K::B: return kVK_ANSI_B;
+        case K::C: return kVK_ANSI_C;
+        case K::D: return kVK_ANSI_D;
+        case K::E: return kVK_ANSI_E;
+        case K::F: return kVK_ANSI_F;
+        case K::G: return kVK_ANSI_G;
+        case K::H: return kVK_ANSI_H;
+        case K::I: return kVK_ANSI_I;
+        case K::J: return kVK_ANSI_J;
+        case K::K: return kVK_ANSI_K;
+        case K::L: return kVK_ANSI_L;
+        case K::M: return kVK_ANSI_M;
+        case K::N: return kVK_ANSI_N;
+        case K::O: return kVK_ANSI_O;
+        case K::P: return kVK_ANSI_P;
+        case K::Q: return kVK_ANSI_Q;
+        case K::R: return kVK_ANSI_R;
+        case K::S: return kVK_ANSI_S;
+        case K::T: return kVK_ANSI_T;
+        case K::U: return kVK_ANSI_U;
+        case K::V: return kVK_ANSI_V;
+        case K::W: return kVK_ANSI_W;
+        case K::X: return kVK_ANSI_X;
+        case K::Y: return kVK_ANSI_Y;
+        case K::Z: return kVK_ANSI_Z;
 
-    // Parses a spec string like "cmd+shift+v" into Carbon's modifier mask +
-    // virtual key code. Case-insensitive; the last non-modifier token is
-    // treated as the key. Returns keyCode == -1 (invalid) if the spec has no
-    // recognizable key, so the caller can detect and fall back to a default.
-    HotkeySpec parseHotkeySpec(const std::string &spec)
+        case K::Digit0: return kVK_ANSI_0;
+        case K::Digit1: return kVK_ANSI_1;
+        case K::Digit2: return kVK_ANSI_2;
+        case K::Digit3: return kVK_ANSI_3;
+        case K::Digit4: return kVK_ANSI_4;
+        case K::Digit5: return kVK_ANSI_5;
+        case K::Digit6: return kVK_ANSI_6;
+        case K::Digit7: return kVK_ANSI_7;
+        case K::Digit8: return kVK_ANSI_8;
+        case K::Digit9: return kVK_ANSI_9;
+
+        case K::F1: return kVK_F1;
+        case K::F2: return kVK_F2;
+        case K::F3: return kVK_F3;
+        case K::F4: return kVK_F4;
+        case K::F5: return kVK_F5;
+        case K::F6: return kVK_F6;
+        case K::F7: return kVK_F7;
+        case K::F8: return kVK_F8;
+        case K::F9: return kVK_F9;
+        case K::F10: return kVK_F10;
+        case K::F11: return kVK_F11;
+        case K::F12: return kVK_F12;
+
+        case K::Left: return kVK_LeftArrow;
+        case K::Right: return kVK_RightArrow;
+        case K::Up: return kVK_UpArrow;
+        case K::Down: return kVK_DownArrow;
+
+        case K::Space: return kVK_Space;
+        case K::Tab: return kVK_Tab;
+        case K::Return: return kVK_Return;
+        case K::Escape: return kVK_Escape;
+
+        // On Apple keyboards the key labelled "delete" backspaces, and
+        // forward-delete is a separate code.
+        case K::Backspace: return kVK_Delete;
+        case K::Delete: return kVK_ForwardDelete;
+
+        case K::Home: return kVK_Home;
+        case K::End: return kVK_End;
+        case K::PageUp: return kVK_PageUp;
+        case K::PageDown: return kVK_PageDown;
+
+        // Apple keyboards have no Insert; Help sits in that position on
+        // full-size layouts and carries the code PC keyboards send for Insert.
+        case K::Insert: return kVK_Help;
+
+        case K::None: return -1;
+        }
+        return -1;
+    }
+
+    UInt32 nativeModifiers(unsigned modifiers)
     {
-        HotkeySpec result;
+        UInt32 mask = 0;
+        if (modifiers & HotkeySpec::ModCmd) mask |= cmdKey;
+        if (modifiers & HotkeySpec::ModCtrl) mask |= controlKey;
+        if (modifiers & HotkeySpec::ModAlt) mask |= optionKey;
+        if (modifiers & HotkeySpec::ModShift) mask |= shiftKey;
+        return mask;
+    }
 
-        std::string lower = spec;
-        for (char &c : lower)
-        {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-
-        std::istringstream iss(lower);
-        std::vector<std::string> tokens;
-        std::string token;
-        while (std::getline(iss, token, '+'))
-        {
-            tokens.push_back(token);
-        }
-
-        for (const auto &t : tokens)
-        {
-            if (t == "cmd" || t == "command")
-                result.modifiers |= cmdKey;
-            else if (t == "shift")
-                result.modifiers |= shiftKey;
-            else if (t == "option" || t == "alt")
-                result.modifiers |= optionKey;
-            else if (t == "ctrl" || t == "control")
-                result.modifiers |= controlKey;
-            else if (t == "space")
-                result.keyCode = kVK_Space;
-            else if (t.size() == 1)
-            {
-                int vk = virtualKeyCodeForChar(t[0]);
-                if (vk >= 0)
-                {
-                    result.keyCode = vk;
-                }
-            }
-            // Unrecognized multi-character tokens (typos, unsupported key
-            // names) are silently skipped; an invalid overall spec is caught
-            // by the caller checking keyCode/modifiers afterward.
-        }
-
-        return result;
+    // True when the spec parses AND names a key this platform can express.
+    bool specIsUsable(const HotkeySpec::Parsed &parsed)
+    {
+        return parsed.isValid() && nativeKeyCode(parsed.key) >= 0;
     }
 }
 
@@ -195,8 +196,7 @@ Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
     status.configFileProvidedSpec = (fromFile != sentinel);
     status.requestedSpec = status.configFileProvidedSpec ? fromFile : kDefaultSpec;
 
-    const HotkeySpec parsed = parseHotkeySpec(status.requestedSpec);
-    status.requestedSpecIsValid = !(parsed.keyCode < 0 || parsed.modifiers == 0);
+    status.requestedSpecIsValid = specIsUsable(HotkeySpec::parse(status.requestedSpec));
     status.effectiveSpec = status.requestedSpecIsValid ? status.requestedSpec : kDefaultSpec;
 
     return status;
@@ -228,20 +228,20 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
     // Read the user's configured hotkey (see paths.h), falling back to the
     // hardcoded default if unconfigured, unparseable, or invalid.
     std::string spec = getConfiguredHotkeySpec(kDefaultSpec);
-    HotkeySpec parsed = parseHotkeySpec(spec);
+    HotkeySpec::Parsed parsed = HotkeySpec::parse(spec);
 
-    if (parsed.keyCode < 0 || parsed.modifiers == 0)
+    if (!specIsUsable(parsed))
     {
-        std::cerr << "[Hotkey] Invalid or unparseable hotkey config \"" << spec
+        std::cerr << "[Hotkey] Invalid or unusable hotkey config \"" << spec
                   << "\" — falling back to the default (" << kDefaultSpec << ").\n";
         spec = kDefaultSpec;
-        parsed = parseHotkeySpec(spec);
+        parsed = HotkeySpec::parse(spec);
     }
     g_hotkeyDisplayName = spec;
 
     OSStatus regStatus = RegisterEventHotKey(
-        parsed.keyCode, parsed.modifiers, hotKeyID,
-        GetApplicationEventTarget(), 0, &hotKeyRef);
+        static_cast<UInt32>(nativeKeyCode(parsed.key)), nativeModifiers(parsed.modifiers),
+        hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef);
 
     if (regStatus != noErr)
     {

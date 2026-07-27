@@ -237,6 +237,31 @@ Without them, `MAKEINTRESOURCE`-based constants such as `IDC_ARROW` resolve to
 their ANSI form and fail to compile against the explicitly `W`-suffixed APIs
 used throughout.
 
+### One parser defines the hotkey syntax for every platform
+
+Each backend used to have its own spec parser, so the same `config.txt` could
+be valid on one OS and silently rejected on another — Linux accepted anything
+`XStringToKeysym()` knew, while macOS and Windows had small hardcoded tables.
+
+`platform/hotkey_spec.*` now owns the syntax, the accepted key names and the
+validation rule (one key plus at least one modifier). Each backend only maps a
+platform-neutral `HotkeySpec::Key` to its native code, which is the part that
+genuinely differs. `tests/hotkey_spec_test.cpp` pins the syntax down so it
+cannot drift.
+
+**Punctuation is deliberately excluded.** Its key codes are layout-dependent
+(Win32 `VK_OEM_*` in particular), so supporting it would either reintroduce
+per-platform divergence or behave differently on non-US keyboards.
+
+**Open question — F-keys on Linux.** The mapping is correct (`f9` resolves to
+`XK_F9`, keycode 75 on a standard keymap) and `XGrabKey` accepts it without
+error, but a synthesised `ctrl+alt+F9` never reaches the grab under
+Xvfb + xdotool, while `ctrl+alt+j` does. This reproduces with a ~20-line pure
+X11 program using no project code, so it is not a defect in the daemon; a bare
+`F9` with no modifiers *is* delivered. Whether this is an Xvfb/xdotool
+limitation or a real X11 behaviour is unresolved — it needs checking on real
+Linux hardware. F-keys are verified working end to end on macOS.
+
 ---
 
 ## Testing and CI

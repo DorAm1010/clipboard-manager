@@ -49,6 +49,7 @@
 #include "hotkey.h"
 #include "window.h"
 #include "platform/paths.h"
+#include "platform/hotkey_spec.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -77,83 +78,75 @@ namespace
     // supplies one this platform cannot parse.
     const std::string kDefaultSpec = "cmd+shift+v";
 
-    struct HotkeySpec
+    // Translates a platform-neutral key (parsed by HotkeySpec) into a Win32
+    // virtual-key code. VK_A..VK_Z and VK_0..VK_9 are defined to equal their
+    // uppercase ASCII values, so letters and digits need no table.
+    // Returns 0 for a key this platform cannot express.
+    UINT nativeKeyCode(HotkeySpec::Key key)
     {
-        UINT modifiers = 0;
-        UINT vkCode = 0;
-    };
+        using K = HotkeySpec::Key;
 
-    // Converts a single lowercase letter/digit/space to its Win32 virtual-key
-    // code. Returns 0 (an invalid/unused vk code for our purposes) for
-    // anything outside the supported set.
-    UINT virtualKeyCodeForChar(char c)
-    {
-        if (c >= 'a' && c <= 'z')
+        const int value = static_cast<int>(key);
+        if (value >= static_cast<int>(K::A) && value <= static_cast<int>(K::Z))
         {
-            // VK_A..VK_Z are defined to equal 'A'..'Z' (uppercase ASCII).
-            return static_cast<UINT>(std::toupper(static_cast<unsigned char>(c)));
+            return static_cast<UINT>('A' + (value - static_cast<int>(K::A)));
         }
-        if (c >= '0' && c <= '9')
+        if (value >= static_cast<int>(K::Digit0) && value <= static_cast<int>(K::Digit9))
         {
-            // VK_0..VK_9 are defined to equal '0'..'9' (ASCII digits).
-            return static_cast<UINT>(c);
+            return static_cast<UINT>('0' + (value - static_cast<int>(K::Digit0)));
         }
-        if (c == ' ')
+
+        switch (key)
         {
-            return VK_SPACE;
+        case K::F1: return VK_F1;
+        case K::F2: return VK_F2;
+        case K::F3: return VK_F3;
+        case K::F4: return VK_F4;
+        case K::F5: return VK_F5;
+        case K::F6: return VK_F6;
+        case K::F7: return VK_F7;
+        case K::F8: return VK_F8;
+        case K::F9: return VK_F9;
+        case K::F10: return VK_F10;
+        case K::F11: return VK_F11;
+        case K::F12: return VK_F12;
+
+        case K::Left: return VK_LEFT;
+        case K::Right: return VK_RIGHT;
+        case K::Up: return VK_UP;
+        case K::Down: return VK_DOWN;
+
+        case K::Space: return VK_SPACE;
+        case K::Tab: return VK_TAB;
+        case K::Return: return VK_RETURN;
+        case K::Escape: return VK_ESCAPE;
+        case K::Backspace: return VK_BACK;
+        case K::Delete: return VK_DELETE;
+        case K::Home: return VK_HOME;
+        case K::End: return VK_END;
+        case K::PageUp: return VK_PRIOR;
+        case K::PageDown: return VK_NEXT;
+        case K::Insert: return VK_INSERT;
+
+        default: return 0;
         }
-        return 0;
     }
 
-    // Parses a spec string like "cmd+shift+v" into a MOD_* modifier mask and
-    // a virtual-key code. Case-insensitive; the last recognized
-    // single-character token is treated as the key. Returns vkCode == 0 if
-    // the spec has no recognizable key, so the caller can detect and fall
-    // back to a default.
-    HotkeySpec parseHotkeySpec(const std::string &spec)
+    UINT nativeModifiers(unsigned modifiers)
     {
-        HotkeySpec result;
+        UINT mask = 0;
+        // Windows has no Command key; MOD_WIN is the closest equivalent.
+        if (modifiers & HotkeySpec::ModCmd) mask |= MOD_WIN;
+        if (modifiers & HotkeySpec::ModCtrl) mask |= MOD_CONTROL;
+        if (modifiers & HotkeySpec::ModAlt) mask |= MOD_ALT;
+        if (modifiers & HotkeySpec::ModShift) mask |= MOD_SHIFT;
+        return mask;
+    }
 
-        std::string lower = spec;
-        for (char &c : lower)
-        {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-
-        std::istringstream iss(lower);
-        std::vector<std::string> tokens;
-        std::string token;
-        while (std::getline(iss, token, '+'))
-        {
-            tokens.push_back(token);
-        }
-
-        for (const auto &t : tokens)
-        {
-            if (t == "cmd" || t == "command" || t == "win" || t == "super" || t == "meta")
-                result.modifiers |= MOD_WIN;
-            else if (t == "shift")
-                result.modifiers |= MOD_SHIFT;
-            else if (t == "option" || t == "alt")
-                result.modifiers |= MOD_ALT;
-            else if (t == "ctrl" || t == "control")
-                result.modifiers |= MOD_CONTROL;
-            else if (t == "space")
-                result.vkCode = VK_SPACE;
-            else if (t.size() == 1)
-            {
-                UINT vk = virtualKeyCodeForChar(t[0]);
-                if (vk != 0)
-                {
-                    result.vkCode = vk;
-                }
-            }
-            // Unrecognized multi-character tokens (typos, unsupported key
-            // names) are silently skipped; an invalid overall spec is caught
-            // by the caller checking vkCode/modifiers afterward.
-        }
-
-        return result;
+    // True when the spec parses AND names a key this platform can express.
+    bool specIsUsable(const HotkeySpec::Parsed &parsed)
+    {
+        return parsed.isValid() && nativeKeyCode(parsed.key) != 0;
     }
 }
 
@@ -171,8 +164,7 @@ Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
     status.configFileProvidedSpec = (fromFile != sentinel);
     status.requestedSpec = status.configFileProvidedSpec ? fromFile : kDefaultSpec;
 
-    const HotkeySpec parsed = parseHotkeySpec(status.requestedSpec);
-    status.requestedSpecIsValid = !(parsed.vkCode == 0 || parsed.modifiers == 0);
+    status.requestedSpecIsValid = specIsUsable(HotkeySpec::parse(status.requestedSpec));
     status.effectiveSpec = status.requestedSpecIsValid ? status.requestedSpec : kDefaultSpec;
 
     return status;
@@ -183,20 +175,22 @@ void Hotkey::runEventLoop(ClipboardManager &manager)
     g_hotkeyThreadId.store(GetCurrentThreadId());
 
     std::string spec = getConfiguredHotkeySpec(kDefaultSpec);
-    HotkeySpec parsed = parseHotkeySpec(spec);
+    HotkeySpec::Parsed parsed = HotkeySpec::parse(spec);
 
-    if (parsed.vkCode == 0 || parsed.modifiers == 0)
+    if (!specIsUsable(parsed))
     {
-        std::cerr << "[Hotkey] Invalid or unparseable hotkey config \"" << spec
+        std::cerr << "[Hotkey] Invalid or unusable hotkey config \"" << spec
                   << "\" — falling back to the default (" << kDefaultSpec << ").\n";
         spec = kDefaultSpec;
-        parsed = parseHotkeySpec(spec);
+        parsed = HotkeySpec::parse(spec);
     }
 
     // MOD_NOREPEAT (available since Windows 7) suppresses repeated WM_HOTKEY
     // messages while the combination is held down — without it, holding the
     // hotkey would toggle the popup open/closed repeatedly.
-    if (!RegisterHotKey(nullptr, kHotkeyId, parsed.modifiers | MOD_NOREPEAT, parsed.vkCode))
+    if (!RegisterHotKey(nullptr, kHotkeyId,
+                        nativeModifiers(parsed.modifiers) | MOD_NOREPEAT,
+                        nativeKeyCode(parsed.key)))
     {
         std::cerr << "[Hotkey] Failed to register global hotkey \"" << spec
                   << "\" (error " << GetLastError() << ") — it may already be "

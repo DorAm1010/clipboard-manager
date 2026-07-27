@@ -1,4 +1,5 @@
 #include "paths.h"
+#include "hotkey_spec.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -147,13 +148,17 @@ bool ensureDefaultConfigFile(const std::string &defaultHotkeySpec)
            "#              Windows key elsewhere; 'super', 'meta' and 'win' are\n"
            "#              accepted as aliases for it on Linux and Windows.\n"
            "#              'option' is an alias for 'alt'.\n"
-           "#   Key:       a single letter (a-z), digit (0-9), or the word\n"
-           "#              'space'. Function keys and punctuation are not\n"
-           "#              supported yet.\n"
+           "#   Keys:      "
+        << HotkeySpec::supportedKeysSummary() << "\n"
+           "#              Aliases: enter=return, esc=escape, del=delete,\n"
+           "#              pgup=pageup, pgdn=pagedown, ins=insert.\n"
+           "#              Punctuation keys are not supported, because their\n"
+           "#              codes vary by keyboard layout.\n"
            "#   At least one modifier is required.\n"
            "#\n"
            "#   Examples:  hotkey=ctrl+alt+v\n"
            "#              hotkey=cmd+shift+space\n"
+           "#              hotkey=ctrl+alt+f9\n"
            "#\n"
            "# After editing, restart the daemon for the change to take effect:\n"
            "#   clipboard-manager --kill && clipboard-manager -d\n"
