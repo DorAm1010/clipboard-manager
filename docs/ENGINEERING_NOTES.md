@@ -253,14 +253,16 @@ cannot drift.
 (Win32 `VK_OEM_*` in particular), so supporting it would either reintroduce
 per-platform divergence or behave differently on non-US keyboards.
 
-**Open question — F-keys on Linux.** The mapping is correct (`f9` resolves to
-`XK_F9`, keycode 75 on a standard keymap) and `XGrabKey` accepts it without
-error, but a synthesised `ctrl+alt+F9` never reaches the grab under
-Xvfb + xdotool, while `ctrl+alt+j` does. This reproduces with a ~20-line pure
-X11 program using no project code, so it is not a defect in the daemon; a bare
-`F9` with no modifiers *is* delivered. Whether this is an Xvfb/xdotool
-limitation or a real X11 behaviour is unresolved — it needs checking on real
-Linux hardware. F-keys are verified working end to end on macOS.
+**Ctrl+Alt+F1..F12 is reserved on Linux.** F-keys work fine, but that one
+modifier combination is the long-standing virtual-terminal switch: the system
+consumes it before any X client's grab, so `XGrabKey` succeeds and the hotkey
+then never fires — indistinguishable from a broken application.
+
+Isolated by testing key classes and then modifier combinations: letters,
+digits, space, escape, arrows and home all fire with Ctrl+Alt, and F9 fires
+with ctrl+shift, alt+shift, super+shift and shift alone. Only Ctrl+Alt+F<n>
+fails. `describeConfiguredHotkey()` on Linux now flags that combination so it
+is reported rather than discovered.
 
 ---
 

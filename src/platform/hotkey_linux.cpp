@@ -227,8 +227,30 @@ Hotkey::ConfigStatus Hotkey::describeConfiguredHotkey()
     status.configFileProvidedSpec = (fromFile != sentinel);
     status.requestedSpec = status.configFileProvidedSpec ? fromFile : kDefaultSpec;
 
-    status.requestedSpecIsValid = specIsUsable(HotkeySpec::parse(status.requestedSpec));
+    const HotkeySpec::Parsed parsed = HotkeySpec::parse(status.requestedSpec);
+    status.requestedSpecIsValid = specIsUsable(parsed);
     status.effectiveSpec = status.requestedSpecIsValid ? status.requestedSpec : kDefaultSpec;
+
+    // Ctrl+Alt+F1..F12 is the long-standing virtual-terminal switch on Linux.
+    // The system consumes it before any X client's grab, so registration
+    // succeeds and the hotkey then never fires — indistinguishable from a
+    // broken app unless it is called out.
+    const bool isCtrlAlt =
+        (parsed.modifiers & HotkeySpec::ModCtrl) && (parsed.modifiers & HotkeySpec::ModAlt);
+    const int keyValue = static_cast<int>(parsed.key);
+    const bool isFunctionKey = keyValue >= static_cast<int>(HotkeySpec::Key::F1) &&
+                               keyValue <= static_cast<int>(HotkeySpec::Key::F12);
+    if (status.requestedSpecIsValid && isCtrlAlt && isFunctionKey)
+    {
+        status.platformWarning =
+            "On Linux, Ctrl+Alt+F1 through Ctrl+Alt+F12 are reserved for switching "
+            "virtual terminals.\n"
+            "         The system consumes them before any application sees them, so this "
+            "hotkey will\n"
+            "         register successfully but never fire. Use a different modifier, "
+            "e.g. ctrl+shift+" +
+            HotkeySpec::keyName(parsed.key) + ".";
+    }
 
     return status;
 }

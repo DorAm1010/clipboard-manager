@@ -96,6 +96,12 @@ keyboard layout.
 The syntax is identical on all three platforms. At least one modifier is
 required. Restart the daemon for changes to take effect.
 
+> **Linux note:** avoid `ctrl+alt+f1` … `ctrl+alt+f12`. Those are reserved for
+> switching virtual terminals, so the system consumes them before any
+> application sees them — the hotkey registers but never fires.
+> `--check-config` warns about this. Use another modifier, e.g.
+> `ctrl+shift+f9`.
+
 To see which hotkey is actually in effect — and whether your config parsed:
 
 ```bash

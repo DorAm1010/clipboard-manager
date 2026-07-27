@@ -505,6 +505,12 @@ int reportHotkeyConfig()
 
     std::cout << "Hotkey:      " << status.effectiveSpec << "\n";
 
+    if (!status.platformWarning.empty())
+    {
+        std::cerr << "\nWarning: " << status.platformWarning << "\n";
+        return 1;
+    }
+
     if (!status.requestedSpecIsValid)
     {
         std::cerr << "\nWarning: \"" << status.requestedSpec
@@ -530,6 +536,13 @@ int reportHotkeyConfig()
 void warnIfHotkeyConfigUnusable()
 {
     const Hotkey::ConfigStatus status = Hotkey::describeConfiguredHotkey();
+
+    if (!status.platformWarning.empty())
+    {
+        std::cerr << "Warning: " << status.platformWarning << "\n";
+        return;
+    }
+
     if (status.requestedSpecIsValid)
     {
         return;

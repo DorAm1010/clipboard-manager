@@ -29,6 +29,12 @@ namespace Hotkey
         /// The spec that will actually be registered — equal to requestedSpec
         /// when it is valid, otherwise the built-in default.
         std::string effectiveSpec;
+
+        /// Set when the spec parses and registers, yet the platform is known
+        /// to intercept it before any application sees it. Empty otherwise.
+        /// Such a hotkey would appear to do nothing at all, so it is reported
+        /// rather than left to be discovered.
+        std::string platformWarning;
     };
 
     /**
