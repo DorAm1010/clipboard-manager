@@ -8,12 +8,13 @@ history.
 ## Features
 
 - Background daemon that polls the clipboard and keeps up to 50 recent entries
-- **Global hotkey popup** (default `Cmd/Ctrl+Shift+V`, configurable) showing your
-  history in a small window, paginated 10 entries per page
+- **Global hotkey popup** (configurable; default `Cmd+Shift+V` on macOS,
+  `Win+Shift+V` on Windows, `Super+Shift+V` on Linux) showing your history in a
+  small window, paginated 10 entries per page
 - **Live search** as you type
 - Click or press Enter to paste an entry — it's promoted to the top of your
-  history and, on all three platforms, auto-typed into whatever app you were
-  using (no manual paste keystroke needed)
+  history and auto-typed into whatever app you were using, with no manual
+  paste keystroke (on macOS this needs Accessibility permission; see below)
 - Click outside the popup, or press Escape, to dismiss it
 - Persists history to disk across restarts
 - Single-instance guard — starting a second daemon refuses to run and tells you
@@ -62,12 +63,24 @@ clipboard-manager -d          # start the background daemon
 clipboard-manager -d --foreground  # same, but keep logs on this terminal (debugging)
 clipboard-manager -H          # print current history and exit
 clipboard-manager --kill      # stop the running daemon
-clipboard-manager             # (no daemon running) interactive terminal mode
+clipboard-manager             # interactive terminal mode (no daemon needed)
+clipboard-manager --check-config   # show the config path and active hotkey
 ```
 
-Once the daemon is running, press the hotkey (default **Cmd+Shift+V** on macOS,
-**Ctrl+Shift+V** on Windows/Linux — "Cmd" maps to the Super/Windows key on
-those platforms) anywhere on your system to open the popup:
+Interactive mode accepts single-letter commands: `h` show history, `c` clear it,
+`s` search, `p <n>` paste entry *n*, `q` quit.
+
+Once the daemon is running, press the hotkey anywhere on your system to open
+the popup. The default spec is `cmd+shift+v`, and `cmd` means the Command key
+on macOS and the **Super / Windows key** elsewhere — so out of the box that is:
+
+| Platform | Default hotkey |
+|----------|----------------|
+| macOS | **Cmd + Shift + V** |
+| Windows | **Win + Shift + V** |
+| Linux | **Super + Shift + V** |
+
+Not sure what is active? Run `clipboard-manager --check-config`.
 
 - **Arrow keys** move the selection, **Enter** or a click pastes it
 - **Left/Right** flip pages
@@ -125,6 +138,22 @@ The data directory (also where `history.txt` and the config file live) is:
 | Windows | `%APPDATA%\ClipboardManager\` |
 | Linux | `$XDG_DATA_HOME/clipboard-manager/` (falls back to `~/.local/share/clipboard-manager/`) |
 
+## macOS: Accessibility permission (for auto-paste)
+
+Selecting an entry always copies it to the clipboard. *Auto-typing* it into the
+app you were using additionally requires **Accessibility** permission, because
+macOS gates synthesising keystrokes that other applications receive. The hotkey
+itself needs no permission.
+
+The daemon triggers the one-time system prompt at startup. If you dismiss it,
+grant it later under **System Settings → Privacy & Security → Accessibility**,
+then restart the daemon.
+
+Without the permission nothing breaks — selecting an entry still puts it on the
+clipboard, you just press paste yourself.
+
+Linux and Windows need no equivalent permission.
+
 ## macOS: building a distributable app
 
 The default build above produces a plain CLI binary. To build a real,
@@ -169,18 +198,22 @@ You only need to do this once per download.
 ```
 clipboard-manager/
 ├── src/
-│   ├── main.cpp                  # Entry point, CLI parsing, daemon/interactive modes
+│   ├── main.cpp                   # Entry point, CLI parsing, daemon/interactive modes
 │   ├── ClipboardManager.h/.cpp    # Core history logic (cross-platform)
+│   ├── PopupModel.h/.cpp          # Popup pagination/search, shared by all backends
+│   ├── ansi.h                     # Terminal colour helpers for the CLI table
 │   └── platform/
 │       ├── clipboard_{mac,win,linux}.{mm,cpp}  # Reading/writing the OS clipboard
-│       ├── hotkey_{mac,win,linux}.{mm,cpp}     # Global hotkey registration + event loop
+│       ├── hotkey_spec.{h,cpp}                 # Hotkey syntax + key names (shared)
+│       ├── hotkey_{mac,win,linux}.{mm,cpp}     # Hotkey registration + event loop
 │       ├── window_{mac,linux,win}.{mm,cpp}     # The popup window
 │       ├── service_{unix,win}.cpp              # Daemonizing, IPC, single-instance guard
 │       └── paths.{h,cpp}                       # Data dir / config file (cross-platform)
-├── packaging/macos/Info.plist.in # macOS .app bundle metadata template
-├── tests/                        # CTest unit tests
-├── docker/                       # Linux test/dev containers (see below)
-├── docs/ENGINEERING_NOTES.md     # Bugs hit, options rejected, constraints found
+├── tests/                         # CTest suites (see "Testing" below)
+├── docker/                        # Linux test/dev containers (see below)
+├── packaging/macos/Info.plist.in  # macOS .app bundle metadata template
+├── docs/ENGINEERING_NOTES.md      # Bugs hit, options rejected, constraints found
+├── learning-files/                # Notes written while building the project
 ├── CMakeLists.txt
 └── README.md
 ```
@@ -192,7 +225,11 @@ without cluttering the code.
 
 ## Testing this project yourself
 
-- `ctest --test-dir build` runs the unit test suite (all platforms).
+- `ctest --test-dir build` runs all four suites on every platform:
+  `race_regression` (start/stop shutdown race), `paste_entry_by_content`
+  (MRU promotion), `popup_model` (pagination and search), and `hotkey_spec`
+  (hotkey syntax and key names). None of them touch the real clipboard or
+  need a GUI.
 - On Linux, `docker/Dockerfile.linux-gui` builds an interactive test desktop
   (Xvfb + a VNC server) so you can actually see and use the popup without a
   real Linux machine — see that file's header comment for usage.
