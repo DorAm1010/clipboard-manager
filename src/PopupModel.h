@@ -34,15 +34,18 @@ public:
         /// Text to display, with embedded newlines collapsed to spaces.
         std::string display;
 
-        /// The entry's exact original text, used to activate it by content
+        /// The entry's ClipboardEntry::key(), used to activate it by identity
         /// rather than by position (search results have no stable position in
-        /// the full history).
+        /// the full history). For a text entry this is its exact original
+        /// text; for an image, a hash-based key, so two images with the same
+        /// label are still told apart. Pass it to
+        /// ClipboardManager::pasteEntryByKey().
         ///
         /// Empty for a placeholder row such as "(no matches)". A real entry
-        /// can never be empty, because the poll loop never stores empty
-        /// clipboard content — so an empty value unambiguously means
+        /// can never have an empty key, because the poll loop never stores
+        /// empty clipboard content — so an empty value unambiguously means
         /// "nothing to activate here".
-        std::string content;
+        std::string key;
     };
 
     /// Everything a backend needs to render one refresh.

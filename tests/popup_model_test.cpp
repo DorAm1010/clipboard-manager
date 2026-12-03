@@ -102,7 +102,7 @@ int main()
         check(view.rows.size() == 1, "empty history renders exactly one row");
         checkEqual(view.rows[0].display, "(clipboard history is empty)",
                    "empty history shows its placeholder");
-        check(view.rows[0].content.empty(),
+        check(view.rows[0].key.empty(),
               "placeholder row carries no content, so it cannot be activated");
         checkEqual(view.statusText, "Page 1 of 1  (< / >)",
                    "empty history still reports Page 1 of 1");
@@ -150,7 +150,7 @@ int main()
         PopupModel::View view = model.build(manager);
         check(view.rows.size() == 2, "search lists only matching entries");
         checkEqual(view.statusText, "2 matches", "plural match count");
-        check(view.rows[0].content == "alpha one" || view.rows[0].content == "alpha two",
+        check(view.rows[0].key == "alpha one" || view.rows[0].key == "alpha two",
               "search rows carry the matching entry's exact content");
 
         model.setQuery("beta");
@@ -161,7 +161,7 @@ int main()
         view = model.build(manager);
         check(view.rows.size() == 1, "a fruitless search renders one placeholder row");
         checkEqual(view.rows[0].display, "(no matches)", "no-match placeholder");
-        check(view.rows[0].content.empty(), "no-match placeholder cannot be activated");
+        check(view.rows[0].key.empty(), "no-match placeholder cannot be activated");
         checkEqual(view.statusText, "0 matches", "zero uses the plural form");
 
         // Search must not be paginated: 25 matches all appear at once.
@@ -184,7 +184,7 @@ int main()
 
         checkEqual(view.rows[0].display, "first second",
                    "newlines collapse to spaces so a row never spans lines");
-        checkEqual(view.rows[0].content, "first\nsecond",
+        checkEqual(view.rows[0].key, "first\nsecond",
                    "content keeps the original newline for pasting");
     }
 

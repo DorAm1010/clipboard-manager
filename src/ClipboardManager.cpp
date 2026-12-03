@@ -1,4 +1,5 @@
 #include "ClipboardManager.h"
+#include "ImageData.h"
 
 #include <thread>
 #include <chrono>
@@ -9,10 +10,18 @@
 #include <cctype>
 #include <filesystem>
 #include <system_error>
+#include <cstdio>
 
 // ─── File-format helpers ──────────────────────────────────────────────────────
 //
 // The on-disk / on-wire format is one entry per line: TIMESTAMP|content.
+//
+// Image entries are saved to disk as "I|TIMESTAMP|<base64 PNG>". Text lines
+// always start with a digit, so the "I|" prefix is unambiguous, and an older
+// build that predates images skips these lines (its timestamp parse fails)
+// instead of misreading them. The IPC form (serializeHistory) never carries
+// image bytes: images go over the wire as an ordinary text line holding their
+// label.
 // Because the line is split on '\n', any newline inside the copied text would
 // corrupt the format (one entry would span several lines). To avoid that we
 // escape newlines to the two-character sequence "\n" on the way out, and undo
@@ -78,6 +87,36 @@ namespace
     }
 }
 
+// ─── ClipboardEntry ───────────────────────────────────────────────────────────
+
+bool ClipboardEntry::makeImage(std::string pngBytes, ClipboardEntry &out)
+{
+    uint32_t width = 0, height = 0;
+    if (pngBytes.size() > ImageData::kMaxImageBytes ||
+        !ImageData::pngDimensions(pngBytes, width, height) ||
+        static_cast<uint64_t>(width) * height > ImageData::kMaxImagePixels)
+    {
+        return false;
+    }
+
+    ClipboardEntry entry(ImageData::label(width, height, pngBytes.size()));
+    entry.kind = EntryKind::Image;
+    entry.imageHash = ImageData::hash64(pngBytes);
+    entry.png = std::make_shared<const std::string>(std::move(pngBytes));
+    out = std::move(entry);
+    return true;
+}
+
+std::string ClipboardEntry::key() const
+{
+    if (!isImage())
+        return content;
+
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(imageHash));
+    return std::string("\x01image:") + hex;
+}
+
 // ─── Constructor / Destructor ─────────────────────────────────────────────────
 
 ClipboardManager::ClipboardManager(size_t maxHistory, unsigned int pollIntervalMs)
@@ -106,6 +145,12 @@ void ClipboardManager::saveHistory(const std::string &path) const
 
     for (const auto &entry : m_history)
     {
+        if (entry.isImage())
+        {
+            outFile << "I|" << std::chrono::system_clock::to_time_t(entry.timestamp)
+                    << "|" << ImageData::base64Encode(*entry.png) << "\n";
+            continue;
+        }
         outFile << std::chrono::system_clock::to_time_t(entry.timestamp)
                 << "|" << escapeNewlines(entry.content)
                 << "\n";
@@ -149,6 +194,34 @@ void ClipboardManager::loadHistory(const std::string &path)
     std::string line;
     while (std::getline(inFile, line))
     {
+        // Image line: I|TIMESTAMP|<base64 PNG>. Anything wrong with it (bad
+        // timestamp, bad base64, not a PNG, over the size cap) skips just
+        // this entry, like a malformed text line.
+        if (line.compare(0, 2, "I|") == 0)
+        {
+            const size_t sep = line.find('|', 2);
+            if (sep == std::string::npos)
+                continue;
+            try
+            {
+                const std::time_t timestamp = std::stoll(line.substr(2, sep - 2));
+                std::string png;
+                ClipboardEntry entry{std::string{}};
+                if (!ImageData::base64Decode(line.substr(sep + 1), png) ||
+                    !ClipboardEntry::makeImage(std::move(png), entry))
+                {
+                    continue;
+                }
+                entry.timestamp = std::chrono::system_clock::from_time_t(timestamp);
+                newHistory.push_back(std::move(entry));
+            }
+            catch (const std::exception &)
+            {
+                continue;
+            }
+            continue;
+        }
+
         // Format: TIMESTAMP|content. The content may itself contain '|'
         // characters, so we split only on the FIRST '|': timestamp is
         // everything before it (always a plain integer, so it never contains
@@ -178,7 +251,7 @@ void ClipboardManager::loadHistory(const std::string &path)
     if (!m_history.empty())
     {
         // history[0] is the most-recently-used entry under MRU ordering.
-        m_lastSeen = m_history.front().content;
+        m_lastSeen = m_history.front().key();
     }
 }
 
@@ -227,7 +300,9 @@ void ClipboardManager::start()
     // asymmetric unlocked access.
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_lastSeen = readClipboard();
+        ClipboardEntry ignored{std::string{}};
+        bool storable = false;
+        m_lastSeen = readCurrent(ignored, storable);
     }
 
     std::cout << "[ClipboardManager] Started. Polling every "
@@ -255,22 +330,37 @@ void ClipboardManager::start()
             // The cost is that a slow platform read can briefly delay other
             // manager calls — a concern only on the Linux xclip subprocess
             // path, which is bounded by its own ~2s timeout.
-            std::string current = readClipboard();
+            ClipboardEntry current{std::string{}};
+            bool storable = false;
+            const std::string currentKey = readCurrent(current, storable);
 
             // No change since last poll → nothing to do this round.
-            // Empty reads (image/file/empty clipboard) are recorded as "seen"
-            // so we don't keep re-evaluating them, but never stored as entries.
-            if (current != m_lastSeen)
+            // Empty reads (file/empty clipboard) and rejected images (too
+            // large, not decodable) are recorded as "seen" so we don't keep
+            // re-evaluating them, but never stored as entries.
+            if (currentKey != m_lastSeen)
             {
-                m_lastSeen = current; // Remember what we acted on.
+                m_lastSeen = currentKey; // Remember what we acted on.
 
-                if (!current.empty())
+                if (!currentKey.empty() && !storable)
+                {
+                    std::cout << "[ClipboardManager] Skipped an image: over "
+                              << ImageData::kMaxImageBytes / (1024 * 1024)
+                              << " MB, too many pixels, or not readable.\n";
+                }
+                else if (!currentKey.empty())
                 {
                     // History is kept in most-recently-used order: index 0 is newest.
-                    // Is this exact text already somewhere in the history?
+                    // Is this exact content already somewhere in the history?
+                    // Images compare by key (hash) and then bytes, so a hash
+                    // collision can never merge two different images.
                     auto it = std::find_if(m_history.begin(), m_history.end(),
-                                           [&current](const ClipboardEntry &e)
-                                           { return e.content == current; });
+                                           [&](const ClipboardEntry &e)
+                                           {
+                                               if (e.key() != currentKey)
+                                                   return false;
+                                               return !e.isImage() || *e.png == *current.png;
+                                           });
 
                     if (it != m_history.end())
                     {
@@ -290,7 +380,11 @@ void ClipboardManager::start()
                         {
                             m_history.pop_back();
                         }
-                        m_history.push_front(ClipboardEntry(current));
+                        m_history.push_front(std::move(current));
+                        if (m_history.front().isImage())
+                        {
+                            enforceImageBudget();
+                        }
 
                         // Stage the new entry for the callback (fired below, after
                         // the lock is released). std::function is truthy when set.
@@ -336,35 +430,46 @@ bool ClipboardManager::pasteEntry(size_t index, std::string &outContent)
     m_history.push_front(std::move(entry));
 
     outContent = m_history.front().content;
-    writeClipboard(outContent);
+    writeEntry(m_history.front());
 
-    // Mark the text we just put on the clipboard as already-seen so the polling
+    // Mark what we just put on the clipboard as already-seen so the polling
     // loop does NOT re-capture it as a duplicate "new" entry on top of the
     // promotion above.
-    m_lastSeen = outContent;
+    m_lastSeen = m_history.front().key();
     return true;
 }
 
 bool ClipboardManager::pasteEntryByContent(const std::string &content)
 {
+    // A text entry's key is its content, so this is exactly pasteEntryByKey.
+    return pasteEntryByKey(content);
+}
+
+bool ClipboardManager::pasteEntryByKey(const std::string &key)
+{
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto it = std::find_if(m_history.begin(), m_history.end(),
-                           [&content](const ClipboardEntry &e)
-                           { return e.content == content; });
+                           [&key](const ClipboardEntry &e)
+                           { return e.key() == key; });
     if (it == m_history.end())
         return false;
 
-    // Same promote-to-front logic as pasteEntry() above, just found by
-    // content instead of position — see this method's header comment for why.
+    promoteAndWrite(it);
+    return true;
+}
+
+void ClipboardManager::promoteAndWrite(std::deque<ClipboardEntry>::iterator it)
+{
+    // Same promote-to-front logic as pasteEntry(), just found by key instead
+    // of position — see pasteEntryByContent()'s header comment for why.
     ClipboardEntry entry = std::move(*it);
     entry.timestamp = std::chrono::system_clock::now();
     m_history.erase(it);
     m_history.push_front(std::move(entry));
 
-    writeClipboard(m_history.front().content);
-    m_lastSeen = m_history.front().content;
-    return true;
+    writeEntry(m_history.front());
+    m_lastSeen = m_history.front().key();
 }
 
 void ClipboardManager::stop()
@@ -384,7 +489,9 @@ void ClipboardManager::clearHistory()
 {
     // Read the current clipboard BEFORE locking so we don't hold the mutex
     // during the (potentially slow) platform clipboard call.
-    std::string current = readClipboard();
+    ClipboardEntry ignored{std::string{}};
+    bool storable = false;
+    const std::string current = readCurrent(ignored, storable);
 
     std::lock_guard<std::mutex> lock(m_mutex);
     m_history.clear();
@@ -394,4 +501,69 @@ void ClipboardManager::clearHistory()
     // is NOT immediately re-captured on the next poll. Only a genuinely new
     // copy after this point will be recorded.
     m_lastSeen = current;
+}
+
+// ─── Private helpers ──────────────────────────────────────────────────────────
+
+std::string ClipboardManager::readCurrent(ClipboardEntry &out, bool &storable)
+{
+    storable = false;
+
+    std::string text = readClipboard();
+    if (!text.empty())
+    {
+        out = ClipboardEntry(std::move(text));
+        storable = true;
+        return out.content;
+    }
+
+    std::string png = readClipboardImage();
+    if (png.empty())
+        return {};
+
+    uint32_t width = 0, height = 0;
+    if (png.size() <= ImageData::kMaxImageBytes && ImageData::pngDimensions(png, width, height) &&
+        static_cast<uint64_t>(width) * height <= ImageData::kMaxImagePixels &&
+        ClipboardEntry::makeImage(std::move(png), out))
+    {
+        storable = true;
+        return out.key();
+    }
+
+    // Not storable, but still give it a stable key so the poller notices it
+    // once (and logs once) rather than treating it as an empty clipboard.
+    ClipboardEntry rejected{std::string{}};
+    rejected.kind = EntryKind::Image;
+    rejected.imageHash = ImageData::hash64(png);
+    return rejected.key();
+}
+
+void ClipboardManager::writeEntry(const ClipboardEntry &entry)
+{
+    if (entry.isImage())
+        writeClipboardImage(*entry.png);
+    else
+        writeClipboard(entry.content);
+}
+
+void ClipboardManager::enforceImageBudget()
+{
+    size_t total = 0;
+    for (const ClipboardEntry &e : m_history)
+    {
+        if (e.isImage())
+            total += e.png->size();
+    }
+
+    // Walk from the back (least recently used) towards the front, dropping
+    // images until the total fits. Index 0 is never dropped: it is what the
+    // user just copied.
+    for (size_t i = m_history.size(); i-- > 1 && total > ImageData::kMaxTotalImageBytes;)
+    {
+        if (m_history[i].isImage())
+        {
+            total -= m_history[i].png->size();
+            m_history.erase(m_history.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    }
 }
