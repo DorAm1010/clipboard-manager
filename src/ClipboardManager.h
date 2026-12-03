@@ -88,12 +88,21 @@ struct ClipboardEntry
      * @brief The identity used for dedup and for activating an entry from
      *        the popup.
      *
-     * For text this is the text itself — exactly what the code used before
-     * images existed. For an image it is "\x01image:" plus the hex hash. The
-     * leading control byte keeps it out of the way of real copied text; two
-     * images of the same size share a label but never a key.
+     * Text and image keys can never be equal, even for hostile clipboard
+     * content:
+     *   - Image: "\x01image:" plus the hex hash. Two images of the same
+     *     size share a label but never a key.
+     *   - Text that does not start with the \x01 byte: the text itself —
+     *     exactly what the code used before images existed, so normal text
+     *     keys are unchanged.
+     *   - Text that does start with \x01: "\x01text:" plus the text. This
+     *     escape stops copied text such as "\x01image:<hash>" from posing as
+     *     an image's key.
      */
     std::string key() const;
+
+    /// key() of a text entry with this content, without building the entry.
+    static std::string textKey(const std::string &text);
 };
 
 // ─── ClipboardManager ─────────────────────────────────────────────────────────
@@ -283,8 +292,8 @@ public:
      *        so it works for image entries too.
      *
      * The popup stores each row's key and activates through this. For text
-     * entries the key is the text, so pasteEntryByContent(text) and
-     * pasteEntryByKey(text) are the same call.
+     * entries the key is normally the text itself (see ClipboardEntry::key()
+     * for the one escaped case); pasteEntryByContent() applies that mapping.
      *
      * @return true if an entry with this key was found and put on the clipboard.
      */

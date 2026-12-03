@@ -107,10 +107,19 @@ bool ClipboardEntry::makeImage(std::string pngBytes, ClipboardEntry &out)
     return true;
 }
 
+std::string ClipboardEntry::textKey(const std::string &text)
+{
+    // See key() in the header: escaping text that starts with \x01 keeps the
+    // text and image key spaces disjoint.
+    if (!text.empty() && text[0] == '\x01')
+        return "\x01text:" + text;
+    return text;
+}
+
 std::string ClipboardEntry::key() const
 {
     if (!isImage())
-        return content;
+        return textKey(content);
 
     char hex[17];
     std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(imageHash));
@@ -353,13 +362,18 @@ void ClipboardManager::start()
                     // History is kept in most-recently-used order: index 0 is newest.
                     // Is this exact content already somewhere in the history?
                     // Images compare by key (hash) and then bytes, so a hash
-                    // collision can never merge two different images.
+                    // collision can never merge two different images. The
+                    // kind check is belt and braces on top of key() keeping
+                    // text and image keys disjoint: a text entry must never
+                    // reach the byte comparison, where its png is null.
                     auto it = std::find_if(m_history.begin(), m_history.end(),
                                            [&](const ClipboardEntry &e)
                                            {
-                                               if (e.key() != currentKey)
+                                               if (e.kind != current.kind || e.key() != currentKey)
                                                    return false;
-                                               return !e.isImage() || *e.png == *current.png;
+                                               if (!e.isImage())
+                                                   return true;
+                                               return e.png && current.png && *e.png == *current.png;
                                            });
 
                     if (it != m_history.end())
@@ -441,8 +455,7 @@ bool ClipboardManager::pasteEntry(size_t index, std::string &outContent)
 
 bool ClipboardManager::pasteEntryByContent(const std::string &content)
 {
-    // A text entry's key is its content, so this is exactly pasteEntryByKey.
-    return pasteEntryByKey(content);
+    return pasteEntryByKey(ClipboardEntry::textKey(content));
 }
 
 bool ClipboardManager::pasteEntryByKey(const std::string &key)
@@ -514,7 +527,7 @@ std::string ClipboardManager::readCurrent(ClipboardEntry &out, bool &storable)
     {
         out = ClipboardEntry(std::move(text));
         storable = true;
-        return out.content;
+        return out.key();
     }
 
     std::string png = readClipboardImage();
