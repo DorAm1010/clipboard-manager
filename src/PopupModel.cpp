@@ -70,7 +70,7 @@ PopupModel::View PopupModel::build(const ClipboardManager &manager) const
             view.rows.reserve(results.size());
             for (const ClipboardEntry &entry : results)
             {
-                view.rows.push_back({collapseNewlines(entry.content), entry.content});
+                view.rows.push_back({collapseNewlines(entry.content), entry.key()});
             }
         }
 
@@ -93,7 +93,7 @@ PopupModel::View PopupModel::build(const ClipboardManager &manager) const
         view.rows.reserve(end - offset);
         for (size_t i = offset; i < end; ++i)
         {
-            view.rows.push_back({collapseNewlines(entries[i].content), entries[i].content});
+            view.rows.push_back({collapseNewlines(entries[i].content), entries[i].key()});
         }
     }
 

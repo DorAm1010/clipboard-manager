@@ -52,6 +52,11 @@ namespace
             ++m_writeCount;
         }
 
+        // Text-only fake: never reports an image, and must not fall through
+        // to the real clipboard's image functions.
+        std::string readClipboardImage() override { return {}; }
+        void writeClipboardImage(const std::string &) override {}
+
     private:
         std::string m_clipboard;
         int m_writeCount = 0;

@@ -1,6 +1,6 @@
 /**
  * @file clipboard_mac.mm
- * @brief macOS clipboard reader using NSPasteboard (Objective-C++).
+ * @brief macOS clipboard access (text and images) using NSPasteboard (Objective-C++).
  *
  * The .mm extension tells the compiler to treat this file as Objective-C++,
  * which allows C++ and Objective-C syntax to be freely mixed in the same
@@ -15,6 +15,8 @@
 // Cocoa is Apple's macOS application framework. Importing it gives us access
 // to NSPasteboard (the clipboard API) and NSString (Apple's string class).
 #import <Cocoa/Cocoa.h>
+
+#include <mutex>
 
 /**
  * @brief Read the current plain-text content of the macOS clipboard.
@@ -60,4 +62,76 @@ void ClipboardManager::writeClipboard(const std::string &text)
     [pb clearContents];  // must clear before writing
     [pb setString:[NSString stringWithUTF8String:text.c_str()]
           forType:NSPasteboardTypeString];
+}
+// ─── Images ──────────────────────────────────────────────────────────────────
+//
+// macOS apps put images on the pasteboard as PNG, TIFF, or both (screenshots
+// copied with Cmd+Ctrl+Shift+4 are PNG; many older apps and Preview offer
+// TIFF). We hand the manager PNG either way, converting TIFF via
+// NSBitmapImageRep.
+//
+// The poller calls this every 500 ms while an image sits on the clipboard.
+// Re-encoding a large TIFF that often would waste CPU, so the converted bytes
+// are cached against NSPasteboard's changeCount, which increments on every
+// clipboard write by any app. The poll thread is the main caller, but
+// clearHistory() can call in from another thread, hence the mutex.
+
+std::string ClipboardManager::readClipboardImage()
+{
+    static std::mutex s_cacheMutex;
+    static NSInteger s_cachedChangeCount = -1;
+    static std::string s_cachedPng;
+    std::lock_guard<std::mutex> lock(s_cacheMutex);
+
+    @autoreleasepool
+    {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        const NSInteger changeCount = [pb changeCount];
+        if (changeCount == s_cachedChangeCount)
+            return s_cachedPng;
+
+        std::string png;
+        NSData *data = [pb dataForType:NSPasteboardTypePNG];
+        if (data == nil)
+        {
+            NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiff != nil)
+            {
+                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            }
+        }
+        if (data != nil)
+            png.assign(static_cast<const char *>([data bytes]), [data length]);
+
+        s_cachedChangeCount = changeCount;
+        s_cachedPng = png;
+        return png;
+    }
+}
+
+void ClipboardManager::writeClipboardImage(const std::string &png)
+{
+    @autoreleasepool
+    {
+        NSData *pngData = [NSData dataWithBytes:png.data() length:png.size()];
+
+        // Offer TIFF alongside PNG: some apps only accept one or the other,
+        // and offering both is what macOS's own screenshot tool does.
+        NSData *tiffData = [[NSBitmapImageRep imageRepWithData:pngData]
+            TIFFRepresentation];
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        if (tiffData != nil)
+        {
+            [pb declareTypes:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ] owner:nil];
+            [pb setData:tiffData forType:NSPasteboardTypeTIFF];
+        }
+        else
+        {
+            [pb declareTypes:@[ NSPasteboardTypePNG ] owner:nil];
+        }
+        [pb setData:pngData forType:NSPasteboardTypePNG];
+    }
 }

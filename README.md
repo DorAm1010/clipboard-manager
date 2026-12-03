@@ -8,6 +8,11 @@ history.
 ## Features
 
 - Background daemon that polls the clipboard and keeps up to 50 recent entries
+- **Text and images**: copied images (screenshots, images from a browser, etc.)
+  are kept too, shown as e.g. `[Image 1280x720, 340 KB]`, and pasted back as
+  images. Searching `image` finds them. If a copy contains both text and an
+  image, the text is kept. Images over 16 MB are skipped, and image history is
+  capped at 64 MB in total (oldest images dropped first)
 - **Global hotkey popup** (configurable; default `Cmd+Shift+V` on macOS,
   `Win+Shift+V` on Windows, `Super+Shift+V` on Linux) showing your history in a
   small window, paginated 10 entries per page
@@ -201,6 +206,7 @@ clipboard-manager/
 │   ├── main.cpp                   # Entry point, CLI parsing, daemon/interactive modes
 │   ├── ClipboardManager.h/.cpp    # Core history logic (cross-platform)
 │   ├── PopupModel.h/.cpp          # Popup pagination/search, shared by all backends
+│   ├── ImageData.h/.cpp           # PNG header, base64, labels for image entries
 │   ├── ansi.h                     # Terminal colour helpers for the CLI table
 │   └── platform/
 │       ├── clipboard_{mac,win,linux}.{mm,cpp}  # Reading/writing the OS clipboard
@@ -225,10 +231,11 @@ without cluttering the code.
 
 ## Testing this project yourself
 
-- `ctest --test-dir build` runs all four suites on every platform:
+- `ctest --test-dir build` runs all five suites on every platform:
   `race_regression` (start/stop shutdown race), `paste_entry_by_content`
-  (MRU promotion), `popup_model` (pagination and search), and `hotkey_spec`
-  (hotkey syntax and key names). None of them touch the real clipboard or
+  (MRU promotion), `popup_model` (pagination and search), `hotkey_spec`
+  (hotkey syntax and key names), and `image_entry` (image history, pasting an
+  older image, persistence, size limits). None of them touch the real clipboard or
   need a GUI.
 - On Linux, `docker/Dockerfile.linux-gui` builds an interactive test desktop
   (Xvfb + a VNC server) so you can actually see and use the popup without a

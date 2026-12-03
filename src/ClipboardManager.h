@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <functional>
 #include <chrono>
@@ -10,11 +12,24 @@
 
 // ─── ClipboardEntry ───────────────────────────────────────────────────────────
 
+/// What kind of data a history entry holds.
+enum class EntryKind
+{
+    Text,
+    Image,
+};
+
 /**
- * @brief A single snapshot of clipboard text captured at a point in time.
+ * @brief A single snapshot of clipboard content captured at a point in time.
  *
- * Every time the clipboard changes to new text, one ClipboardEntry is created
- * and appended to ClipboardManager's internal history deque.
+ * Every time the clipboard changes to new text or a new image, one
+ * ClipboardEntry is created and appended to ClipboardManager's internal
+ * history deque.
+ *
+ * For an image entry, `content` holds a human-readable label such as
+ * "[Image 1280x720, 340 KB]" rather than the pixels, so everything that
+ * displays or searches entries (popup, CLI table, IPC, search) works on
+ * images unchanged. The PNG bytes live in `png`.
  *
  * Design note: this is a plain data struct (no private members, no invariants
  * to protect), so we use `struct` rather than `class` as a signal to readers
@@ -22,7 +37,12 @@
  */
 struct ClipboardEntry
 {
-    /// The raw text that was on the clipboard when this entry was captured.
+    /// Text or image. Defaults to Text so every existing text code path is
+    /// unchanged.
+    EntryKind kind = EntryKind::Text;
+
+    /// The raw text that was on the clipboard (Text), or the display label
+    /// (Image).
     std::string content;
 
     /// Wall-clock time at which the entry was captured.
@@ -30,8 +50,19 @@ struct ClipboardEntry
     /// without losing precision.
     std::chrono::system_clock::time_point timestamp;
 
+    /// Encoded PNG bytes; null for text entries.
+    ///
+    /// Shared and immutable because history() returns the whole deque by
+    /// value on every popup refresh: a shared_ptr makes that copy a reference
+    /// count bump instead of duplicating megabytes of image data.
+    std::shared_ptr<const std::string> png;
+
+    /// ImageData::hash64 of `png`; 0 for text entries. Cached so dedup and
+    /// key() never rehash.
+    uint64_t imageHash = 0;
+
     /**
-     * @brief Construct an entry from a text string, stamping the current time.
+     * @brief Construct a text entry, stamping the current time.
      *
      * @param text  The clipboard text. Taken by value so the caller can pass
      *              either an lvalue (copied once) or an rvalue/temporary
@@ -42,6 +73,27 @@ struct ClipboardEntry
         : content(std::move(text)), timestamp(std::chrono::system_clock::now())
     {
     }
+
+    /**
+     * @brief Build an image entry from PNG bytes, stamping the current time.
+     *
+     * @return false (leaving @p out untouched) if @p pngBytes is not a PNG
+     *         or exceeds ImageData::kMaxImageBytes.
+     */
+    static bool makeImage(std::string pngBytes, ClipboardEntry &out);
+
+    bool isImage() const { return kind == EntryKind::Image; }
+
+    /**
+     * @brief The identity used for dedup and for activating an entry from
+     *        the popup.
+     *
+     * For text this is the text itself — exactly what the code used before
+     * images existed. For an image it is "\x01image:" plus the hex hash. The
+     * leading control byte keeps it out of the way of real copied text; two
+     * images of the same size share a label but never a key.
+     */
+    std::string key() const;
 };
 
 // ─── ClipboardManager ─────────────────────────────────────────────────────────
@@ -227,6 +279,18 @@ public:
     bool pasteEntryByContent(const std::string &content);
 
     /**
+     * @brief Like pasteEntryByContent(), but looks the entry up by its key()
+     *        so it works for image entries too.
+     *
+     * The popup stores each row's key and activates through this. For text
+     * entries the key is the text, so pasteEntryByContent(text) and
+     * pasteEntryByKey(text) are the same call.
+     *
+     * @return true if an entry with this key was found and put on the clipboard.
+     */
+    bool pasteEntryByKey(const std::string &key);
+
+    /**
      * @brief Serialize the current history into a string.
      *
      * @return A string representation of the history, suitable for saving to a file.
@@ -275,7 +339,46 @@ protected:
      */
     virtual void writeClipboard(const std::string &text);
 
+    /**
+     * @brief Read an image from the system clipboard, as PNG bytes.
+     *
+     * Only consulted when readClipboard() found no text: if the clipboard
+     * holds both (e.g. cells copied from a spreadsheet), the text wins, which
+     * is what the manager recorded before image support existed.
+     *
+     * Backends convert their native format to PNG (TIFF on macOS, DIB on
+     * Windows) and may return more than ImageData::kMaxImageBytes; the
+     * manager rejects oversized images itself.
+     *
+     * @return PNG bytes, or an empty string if there is no image.
+     */
+    virtual std::string readClipboardImage();
+
+    /**
+     * @brief Put a PNG image on the system clipboard, replacing its content.
+     *
+     * Backends also offer their platform's native image format alongside
+     * PNG where apps expect it (TIFF on macOS, CF_DIB on Windows).
+     */
+    virtual void writeClipboardImage(const std::string &png);
+
 private:
+    /// Read the clipboard as one entry: text if there is any, otherwise an
+    /// image. Returns the entry's key(), or "" if the clipboard holds neither.
+    /// Sets @p storable to false for content that should be noticed but not
+    /// kept (an image over ImageData::kMaxImageBytes, or invalid PNG data).
+    std::string readCurrent(ClipboardEntry &out, bool &storable);
+
+    /// Write an entry (text or image) to the system clipboard.
+    void writeEntry(const ClipboardEntry &entry);
+
+    /// Shared promote-to-front logic for the paste methods. Caller holds m_mutex.
+    void promoteAndWrite(std::deque<ClipboardEntry>::iterator it);
+
+    /// Drop least-recently-used image entries until all images together fit
+    /// ImageData::kMaxTotalImageBytes. Never drops the front entry. Caller
+    /// holds m_mutex.
+    void enforceImageBudget();
 
     /// Mutex to protect access to the history and last-seen values.
     /// This is needed because `history()` and `clearHistory()` can be called
@@ -299,7 +402,7 @@ private:
     /// documented contract.)
     std::atomic<bool> m_running{true};
 
-    /// The last clipboard text we acted on, used to detect changes.
+    /// key() of the last clipboard content we acted on, used to detect changes.
     /// Storing this avoids firing the callback when the clipboard content
     /// is re-read but has not actually changed since the last poll.
     std::string m_lastSeen;

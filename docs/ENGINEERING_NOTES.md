@@ -75,6 +75,52 @@ written — pre-release, single known user, cosmetic one-time effect.
 
 ---
 
+### Image entries: one format, stored inline, text wins
+
+Images were added as a second entry kind rather than a separate history.
+Decisions, and what they replaced:
+
+- **PNG is the only format the core sees.** Each backend converts its native
+  format (TIFF on macOS, `CF_DIB` on Windows) to PNG on read and offers both
+  again on write. History, dedup, labels and persistence are then identical
+  on every platform. The cost is an encode per copied image, which the macOS
+  and Windows backends cache against the clipboard's change counter
+  (`changeCount`, `GetClipboardSequenceNumber`) so a sitting image is not
+  re-encoded every 500 ms poll. Linux has no cheap counter through `xclip`,
+  so it re-reads the PNG each poll while an image is on the clipboard.
+- **Images live inside `history.txt` as base64, not in separate files.**
+  A separate `images/<id>.png` per entry was the first design. It was dropped
+  because history is only written on exit and read at startup, so a single
+  file gives the same result without orphan-file cleanup, a second set of
+  permissions, or two files that can disagree after a crash. Base64 costs
+  ~33% more disk. The line form is `I|TIMESTAMP|<base64>`: text lines always
+  start with a digit, so this is unambiguous, and an older build skips these
+  lines (its timestamp parse fails) instead of misreading them.
+- **Storing an absolute path to the image was rejected.** A path read back
+  from `history.txt` would let anyone who can edit that file make the daemon
+  read arbitrary files, and it breaks when the data directory moves. Many
+  images (screenshots, browser copies) also have no file at all.
+- **When the clipboard holds text and an image, only the text is recorded.**
+  That is what happened before image support (e.g. spreadsheet cells), so no
+  existing behaviour changed. Recording both was rejected as noisy.
+- **Identity is a key, not the display text.** Two images of the same size
+  have identical labels, so the popup activates rows by
+  `ClipboardEntry::key()` (the text itself, or a hash for images) through
+  `pasteEntryByKey()`. Dedup also compares bytes after a hash match, so a hash
+  collision cannot merge two different images.
+- **Limits:** 16 MB per image, 64M pixels per image (a small PNG can decode to
+  gigabytes), and 64 MB of images in total, evicting least-recently-used
+  images first and never text. These bound both memory and `history.txt`.
+- **Windows 32-bit DIBs are treated as opaque.** Their fourth byte is often
+  zero rather than real alpha, which would make the whole image transparent.
+  Apps that care about alpha also offer the `"PNG"` format, which is read
+  first.
+
+**Covered by:** `tests/image_entry_test.cpp` (core, fake clipboard). The
+platform conversions are not covered by CI: they were checked by hand on
+macOS against the real pasteboard; Linux and Windows are compiled in CI but
+their image paths need a manual copy/paste check.
+
 ## macOS
 
 ### `fork()` without `exec()` pegged a full CPU core

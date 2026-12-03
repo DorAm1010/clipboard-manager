@@ -31,16 +31,17 @@
  * cursor movement. Both the search field and the current page reset on every
  * fresh open, so you never reopen the popup and see a stale query or page.
  *
- * Row activation is content-based (activateRow/pasteEntryByContent) rather
+ * Row activation is key-based (activateRow/pasteEntryByKey) rather
  * than index-based, because search results have no direct position in the
  * full history. Both the paginated and search views populate a parallel
  * "rawContents" array that the table's click/Enter handler looks up by row
- * and hands to ClipboardManager::pasteEntryByContent(). A row therefore
- * always maps to "the entry with this exact text", which stays correct even
- * if the background poller changes history while the popup is open.
+ * and hands to ClipboardManager::pasteEntryByKey(). A row therefore
+ * always maps to "the entry with this key" (its exact text, or an image hash),
+ * which stays correct even if the background poller changes history while
+ * the popup is open.
  *
  * Selecting a row copies that entry to the system clipboard, promotes it to
- * the front of history (see ClipboardManager::pasteEntryByContent — "most
+ * the front of history (see ClipboardManager::pasteEntryByKey — "most
  * recently used" applies to selecting/pasting, not just to fresh copies),
  * closes the popup, and — if this app has been granted Accessibility
  * permission — synthesizes a Cmd+V keystroke so it's actually pasted into
@@ -149,7 +150,7 @@ namespace
     }
 
     // Copies the entry shown at on-screen `row` (looked up by its exact text
-    // — see the file header for why this is content-based, not index-based)
+    // — see the file header for why this is key-based, not index-based)
     // to the system clipboard, closes the popup, and — if Accessibility
     // permission has been granted — auto-pastes it into whatever app was
     // frontmost.
@@ -160,15 +161,15 @@ namespace
             return;
         }
 
-        std::string content([rawContents[(NSUInteger)row] UTF8String]);
-        if (content.empty())
+        std::string key([rawContents[(NSUInteger)row] UTF8String]);
+        if (key.empty())
         {
             // A placeholder row ("(no matches)" and friends) carries no
             // content, so there is nothing to activate.
             return;
         }
 
-        if (g_manager->pasteEntryByContent(content))
+        if (g_manager->pasteEntryByKey(key))
         {
             [g_panel orderOut:nil];
 
@@ -193,7 +194,7 @@ namespace
                                });
             }
         }
-        // pasteEntryByContent() returning false means the underlying entry
+        // pasteEntryByKey() returning false means the underlying entry
         // vanished between being shown and being activated (e.g. evicted by
         // the 50-entry cap) — an accepted, rare edge case. Leave the popup
         // open in that case.
@@ -278,7 +279,7 @@ void PopupWindow::ensureAccessibilityPermission()
 
 // Data source backing the table view. Holds pre-formatted display strings
 // (rows) AND the corresponding unformatted original text (rawContents, same
-// indices) — see the file header for why activation is content-based.
+// indices) — see the file header for why activation is key-based.
 // Also serves as the table's click target: a single click on a row is
 // treated the same as pressing Enter on it (see the file header's
 // paste-behavior note for why this is a "quick palette" style single-click
@@ -522,7 +523,7 @@ namespace
         for (const PopupModel::Row &row : view.rows)
         {
             [rows addObject:[NSString stringWithUTF8String:row.display.c_str()]];
-            [rawContents addObject:[NSString stringWithUTF8String:row.content.c_str()]];
+            [rawContents addObject:[NSString stringWithUTF8String:row.key.c_str()]];
         }
 
         [g_dataSource setRows:rows];

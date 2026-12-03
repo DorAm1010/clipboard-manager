@@ -26,8 +26,10 @@
 #if defined(__linux__)
 
 #include "ClipboardManager.h"
+#include "ImageData.h"
 #include <cstdio> // popen(), pclose(), fread()
 #include <array>  // std::array for the read buffer
+#include <sstream>
 
 /**
  * @brief Read the current plain-text content of the X11 clipboard.
@@ -109,6 +111,76 @@ void ClipboardManager::writeClipboard(const std::string &text)
         return;
     }
     fwrite(text.data(), 1, text.size(), pipe);
+    pclose(pipe);
+}
+
+// ─── Images ──────────────────────────────────────────────────────────────────
+//
+// X11 clipboard owners advertise the formats they can serve as "targets".
+// We ask for the list first and only request image/png if it is offered:
+// asking xclip for a target the owner doesn't have just fails, but costs a
+// full round trip every 500 ms poll.
+//
+// Browsers, GIMP, screenshot tools and GTK/Qt apps all offer image/png, so we
+// don't attempt other formats (image/bmp, image/jpeg) here.
+
+namespace
+{
+    // Run a read command and collect at most `limit` bytes of its stdout.
+    // Stopping early (then pclose) makes xclip exit on SIGPIPE, so an
+    // enormous image can never be pulled fully into memory.
+    std::string readCommand(const char *command, size_t limit)
+    {
+        FILE *pipe = popen(command, "r");
+        if (!pipe)
+            return {};
+
+        std::string result;
+        std::array<char, 64 * 1024> buffer{};
+        size_t n;
+        while (result.size() <= limit &&
+               (n = fread(buffer.data(), 1, buffer.size(), pipe)) > 0)
+        {
+            result.append(buffer.data(), n);
+        }
+        pclose(pipe);
+        return result;
+    }
+}
+
+std::string ClipboardManager::readClipboardImage()
+{
+    const std::string targets =
+        readCommand("timeout 2 xclip -selection clipboard -t TARGETS -o 2>/dev/null", 64 * 1024);
+
+    // One target name per line; match a whole line.
+    bool offersPng = false;
+    std::istringstream lines(targets);
+    for (std::string line; std::getline(lines, line);)
+    {
+        if (line == "image/png")
+        {
+            offersPng = true;
+            break;
+        }
+    }
+    if (!offersPng)
+        return {};
+
+    // Read one byte past the cap: the manager then sees an oversized image
+    // and rejects it, rather than receiving a silently truncated PNG.
+    return readCommand("timeout 2 xclip -selection clipboard -t image/png -o 2>/dev/null",
+                       ImageData::kMaxImageBytes + 1);
+}
+
+void ClipboardManager::writeClipboardImage(const std::string &png)
+{
+    // Same long-lived-child behaviour as writeClipboard() above: xclip keeps
+    // serving the image until another app takes the clipboard.
+    FILE *pipe = popen("timeout 2 xclip -selection clipboard -t image/png -i", "w");
+    if (!pipe)
+        return;
+    fwrite(png.data(), 1, png.size(), pipe);
     pclose(pipe);
 }
 

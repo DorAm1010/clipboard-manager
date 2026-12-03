@@ -25,6 +25,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # executables link the same compiled objects (compile once, reuse).
 set(CORE_SOURCES
     src/ClipboardManager.cpp
+    src/ImageData.cpp
     src/PopupModel.cpp
     src/platform/hotkey_spec.cpp
     src/platform/paths.cpp
@@ -66,7 +67,9 @@ elseif(WIN32)
     # ws2_32 must be declared here rather than relying on the MSVC-only
     # `#pragma comment(lib, "Ws2_32.lib")` in service_win.cpp, which other
     # toolchains (MinGW/GCC, Clang) silently ignore.
-    target_link_libraries(clipboard_core PUBLIC user32 ws2_32)
+    # windowscodecs + ole32: WIC (Windows Imaging Component) and COM, used by
+    # clipboard_win.cpp to convert clipboard bitmaps (CF_DIB) to and from PNG.
+    target_link_libraries(clipboard_core PUBLIC user32 ws2_32 windowscodecs ole32)
 
     # UNICODE/_UNICODE make system constants like IDC_ARROW resolve to their
     # wide-string (W) form consistently with the explicit *W-suffixed API
@@ -222,3 +225,13 @@ target_compile_options(hotkey_spec_test PRIVATE ${PROJECT_WARNINGS})
 
 add_test(NAME hotkey_spec COMMAND hotkey_spec_test)
 set_tests_properties(hotkey_spec PROPERTIES TIMEOUT 30)
+
+# Image entries: dedup, pasting an older image, persistence as base64, size
+# limits. Runs against an in-memory clipboard, so it needs no GUI and never
+# touches the real clipboard.
+add_executable(image_entry_test tests/image_entry_test.cpp)
+target_link_libraries(image_entry_test PRIVATE clipboard_core)
+target_compile_options(image_entry_test PRIVATE ${PROJECT_WARNINGS})
+
+add_test(NAME image_entry COMMAND image_entry_test)
+set_tests_properties(image_entry PROPERTIES TIMEOUT 60)

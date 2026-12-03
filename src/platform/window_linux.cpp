@@ -26,10 +26,10 @@
  *     on a focused row also activates it via GtkListBoxRow's own default key
  *     bindings — no extra code needed for that, mirroring how NSTableView's
  *     arrow-key navigation needed no extra code on macOS either.
- *   - Row activation is content-based (activateRow/pasteEntryByContent), not
+ *   - Row activation is key-based (activateRow/pasteEntryByKey), not
  *     index-based, for the same reason as macOS: search results have no
  *     direct position in the full history. g_rowRawContents is the parallel
- *     array of exact original text, indexed the same as the visible rows.
+ *     array of entry keys (exact text, or an image hash), indexed like the rows.
  *   - Left/Right change pages when the LIST has keyboard focus (the default
  *     state); Up/Down/Return/Escape are intercepted by the search entry's own
  *     key-press-event handler so they still work identically even while
@@ -41,7 +41,7 @@
  *     focus to the search entry when the list has focus; once the search
  *     entry itself has focus, "s" is just a normal character.
  *   - Selecting a row promotes it to the front of history via
- *     ClipboardManager::pasteEntryByContent(), hides the window, and — if the
+ *     ClipboardManager::pasteEntryByKey(), hides the window, and — if the
  *     X11 XTest extension is available — synthesizes a Ctrl+V keystroke so it
  *     lands in whatever window was focused before the popup opened.
  *   - Click outside to dismiss: the window's "focus-out-event" signal, the
@@ -98,7 +98,7 @@ namespace
     // Whether the X11 server this GDK connection talks to supports the XTest
     // extension. Checked once, lazily, the first time the window is built.
     // If false, entries are still written to the clipboard (via
-    // pasteEntryByContent) — we just skip the synthesized keystroke, the same
+    // pasteEntryByKey) — we just skip the synthesized keystroke, the same
     // "degrade to clipboard-only" fallback macOS uses when Accessibility
     // permission hasn't been granted.
     bool g_xtestAvailable = false;
@@ -151,7 +151,7 @@ namespace
     }
 
     // Copies the entry shown at row `index` (looked up by its exact text —
-    // see the file header for why this is content-based, not index-based) to
+    // see the file header for why this is key-based, not index-based) to
     // the system clipboard, hides the popup, and — if the XTest extension is
     // available — auto-pastes it into whatever window was focused before the
     // popup opened.
@@ -165,15 +165,15 @@ namespace
             return;
         }
 
-        const std::string content = g_rowRawContents[static_cast<size_t>(index)];
-        if (content.empty())
+        const std::string key = g_rowRawContents[static_cast<size_t>(index)];
+        if (key.empty())
         {
             // A placeholder row ("(no matches)" and friends) carries no
             // content, so there is nothing to activate.
             return;
         }
 
-        if (g_manager->pasteEntryByContent(content))
+        if (g_manager->pasteEntryByKey(key))
         {
             gtk_widget_hide(g_window);
 
@@ -188,7 +188,7 @@ namespace
                 g_timeout_add(50, synthesizePasteTimeoutCallback, nullptr);
             }
         }
-        // pasteEntryByContent() returning false means the underlying entry
+        // pasteEntryByKey() returning false means the underlying entry
         // vanished between being shown and being activated (e.g. evicted by
         // the 50-entry cap) — an accepted, rare edge case. Leave the popup open.
     }
@@ -402,7 +402,7 @@ namespace
         for (const PopupModel::Row &row : view.rows)
         {
             addRow(row.display);
-            g_rowRawContents.push_back(row.content);
+            g_rowRawContents.push_back(row.key);
         }
 
         gtk_widget_show_all(g_listBox);

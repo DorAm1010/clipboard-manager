@@ -23,11 +23,11 @@
  *     SetWindowLongPtr(GWLP_WNDPROC, ...) technique — pure user32, no extra
  *     comctl32 dependency for SetWindowSubclass) and calling the original
  *     procedure for everything else.
- *   - Row activation is content-based (activateRow/pasteEntryByContent), not
+ *   - Row activation is key-based (activateRow/pasteEntryByKey), not
  *     index-based, for the same reason as macOS/Linux: search results have
  *     no direct position in the full history. g_rowRawContents is the
- *     parallel array of exact original text, indexed the same as the
- *     visible LISTBOX rows.
+ *     parallel array of entry keys (exact text, or an image hash), indexed
+ *     the same as the visible LISTBOX rows.
  *   - A single mouse click activates a row: intercepted via WM_LBUTTONDOWN
  *     in the subclass — call the original procedure first (so the built-in
  *     click-to-select behavior runs and updates the selection), then read
@@ -44,7 +44,7 @@
  *     entry" hint text — the Win32 equivalent of NSSearchField's
  *     placeholderString / GtkEntry's placeholder-text.
  *   - Selecting a row promotes it to the front of history via
- *     ClipboardManager::pasteEntryByContent(), hides the window, and
+ *     ClipboardManager::pasteEntryByKey(), hides the window, and
  *     synthesizes a Ctrl+V keystroke via SendInput() so it lands in
  *     whatever window was focused before the popup opened — the Win32
  *     analogue of macOS's CGEventPost / Linux's XTestFakeKeyEvent. No
@@ -164,7 +164,7 @@ namespace
     }
 
     // Copies the entry shown at row `index` (looked up by its exact text —
-    // see the file header for why this is content-based, not index-based) to
+    // see the file header for why this is key-based, not index-based) to
     // the system clipboard, hides the popup, and — after a short delay —
     // auto-pastes it into whatever window was focused before the popup
     // opened.
@@ -178,20 +178,20 @@ namespace
             return;
         }
 
-        const std::string content = g_rowRawContents[static_cast<size_t>(index)];
-        if (content.empty())
+        const std::string key = g_rowRawContents[static_cast<size_t>(index)];
+        if (key.empty())
         {
             // A placeholder row ("(no matches)" and friends) carries no
             // content, so there is nothing to activate.
             return;
         }
 
-        if (g_manager->pasteEntryByContent(content))
+        if (g_manager->pasteEntryByKey(key))
         {
             ShowWindow(g_hwnd, SW_HIDE);
             SetTimer(g_hwnd, kPasteTimerId, kPasteDelayMs, nullptr);
         }
-        // pasteEntryByContent() returning false means the underlying entry
+        // pasteEntryByKey() returning false means the underlying entry
         // vanished between being shown and being activated (e.g. evicted by
         // the 50-entry cap) — an accepted, rare edge case. Leave the popup open.
     }
@@ -456,7 +456,7 @@ namespace
         for (const PopupModel::Row &row : view.rows)
         {
             addRow(row.display);
-            g_rowRawContents.push_back(row.content);
+            g_rowRawContents.push_back(row.key);
         }
 
         SetWindowTextW(g_statusLabel, toWide(view.statusText).c_str());
