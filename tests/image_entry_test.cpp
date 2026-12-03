@@ -14,6 +14,8 @@
 //   - Size limits: oversized images are skipped; the total image budget
 //     evicts the least-recently-used images and never text.
 //   - The IPC form never carries image bytes.
+//   - Copied text crafted to equal an image's key can't crash the poller or
+//     be pasted in the image's place.
 //
 // The "PNGs" here are synthetic: a real signature and IHDR chunk followed by
 // filler. The core only ever reads the header (dimensions) and treats the
@@ -480,6 +482,49 @@ namespace
         settle();
         check(mgr.history().empty(), "clear stays cleared while the same image is still on the clipboard");
     }
+
+    // Copied text that is byte-for-byte an image's key must neither crash the
+    // poller (it used to dereference the text entry's null png) nor be
+    // mistaken for the image when pasting.
+    void testCraftedTextCannotPoseAsImage()
+    {
+        const std::string img = makePng(30, 30, 'k');
+        ClipboardEntry probe{std::string{}};
+        ClipboardEntry::makeImage(img, probe);
+        const std::string imageKey = probe.key();
+        const std::string crafted = imageKey; // "\x01image:<hash>"
+
+        check(ClipboardEntry(crafted).key() != imageKey, "crafted: text key differs from the image key");
+
+        // Image first, then the crafted text (the order that crashed).
+        {
+            FakeClipboardManager mgr(50, 5);
+            Poller poller(mgr);
+            mgr.setImage(img);
+            check(waitFor([&] { return mgr.history().size() == 1; }), "crafted: image recorded");
+            mgr.setText(crafted);
+            check(waitFor([&] { return mgr.history().size() == 2; }),
+                  "crafted: text recorded as its own entry (and the poller survived)");
+
+            check(mgr.pasteEntryByKey(imageKey) && mgr.image() == img,
+                  "crafted: the image key still pastes the image");
+            check(mgr.pasteEntryByContent(crafted) && mgr.text() == crafted,
+                  "crafted: the text pastes as text");
+            settle();
+            check(mgr.history().size() == 2, "crafted: no duplicates after pasting both");
+        }
+
+        // Crafted text first, then the image.
+        {
+            FakeClipboardManager mgr(50, 5);
+            Poller poller(mgr);
+            mgr.setText(crafted);
+            check(waitFor([&] { return mgr.history().size() == 1; }), "crafted (reverse): text recorded");
+            mgr.setImage(img);
+            check(waitFor([&] { auto h = mgr.history(); return h.size() == 2 && h[0].isImage(); }),
+                  "crafted (reverse): image recorded as a new entry, not merged into the text");
+        }
+    }
 }
 
 int main()
@@ -494,6 +539,7 @@ int main()
     testImageBudgetEvictsOldestImages();
     testIpcCarriesNoImageBytes();
     testClearWithImageOnClipboard();
+    testCraftedTextCannotPoseAsImage();
 
     if (g_failures == 0)
     {
