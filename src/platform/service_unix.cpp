@@ -19,6 +19,7 @@
 #include <sys/time.h> // timeval for SO_RCVTIMEO
 #include <poll.h>
 #include <chrono>
+#include <thread>
 #include <filesystem>
 #include <cstring>  // strlen, strerror
 #include <cstdio>   // std::perror, std::remove
@@ -110,6 +111,49 @@ namespace
             }
         }
         return false;
+    }
+
+    // How long --kill waits for the daemon to finish shutting down.
+    constexpr std::chrono::seconds kStopTimeout{10};
+
+    // True once `pid` no longer runs. A zombie counts as exited: it has run
+    // its last instruction and only awaits reaping by its parent, which for a
+    // detached daemon is init — and in some containers nothing reaps at all,
+    // so kill(pid, 0), which succeeds on a zombie, would never report it gone.
+    bool processHasExited(pid_t pid)
+    {
+        if (kill(pid, 0) != 0 && errno == ESRCH)
+        {
+            return true;
+        }
+#if defined(__linux__)
+        std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+        std::string content;
+        if (std::getline(stat, content))
+        {
+            // Format: "pid (comm) state ...". comm may contain spaces and
+            // parentheses, so find the state after the last ')'.
+            const std::size_t close = content.rfind(')');
+            if (close != std::string::npos && close + 2 < content.size() && content[close + 2] == 'Z')
+            {
+                return true;
+            }
+        }
+#endif
+        return false;
+    }
+
+    // Removes the PID file only if it still names `pid`, so a file written
+    // by a newer daemon in the meantime is left alone.
+    void removePidFileIfStillNames(pid_t pid)
+    {
+        std::ifstream in(Service::pidFilePath());
+        pid_t recorded = 0;
+        if (in >> recorded && recorded == pid)
+        {
+            in.close();
+            std::remove(Service::pidFilePath().c_str());
+        }
     }
 
     // send() may write less than asked on a stream socket.
@@ -301,27 +345,55 @@ int Service::stop()
         return EXIT_FAILURE;
     }
 
-    pid_t pid;
+    pid_t pid = 0;
     pid_file >> pid;
     pid_file.close();
-
-    std::cout << "Sending SIGTERM to daemon process " << pid << "...\n";
-
-    // send SIGTERM signal to target PID
-    if (kill(pid, SIGTERM) == 0)
+    if (pid <= 0)
     {
-        std::cout << "Stop signal sent successfully.\n";
-        std::remove(Service::pidFilePath().c_str());  // Clean up PID file
-        std::remove(Service::socketPath().c_str());    // Clean up stale socket file
-        return EXIT_SUCCESS;
-    }
-    else
-    {
-        std::cerr << "Failed to terminate process. It might have already exited.\n";
+        std::cerr << "Error: the PID file is unreadable; removing it.\n";
         std::remove(Service::pidFilePath().c_str());
-        std::remove(Service::socketPath().c_str());
         return EXIT_FAILURE;
     }
+
+    if (kill(pid, SIGTERM) != 0)
+    {
+        std::cerr << "The daemon (PID " << pid << ") is not running; removing its stale PID file.\n";
+        removePidFileIfStillNames(pid);
+        return EXIT_FAILURE;
+    }
+
+    std::cout << "Stopping the daemon (PID " << pid << ")..." << std::flush;
+
+    // Wait for the process to be gone before reporting success. Shutdown
+    // takes about a second and a half: the request server notices the stop
+    // only on its next one-second poll, and the history is saved last. Until
+    // the process has exited, the PID file stays, so `clipboard-manager -d`
+    // refuses to start a second daemon alongside the one still shutting
+    // down. Removing it early (as this used to) let `--kill && -d` start a
+    // new daemon that read the history before the old one had saved it, and
+    // whose socket the old one then deleted on its way out.
+    const auto deadline = std::chrono::steady_clock::now() + kStopTimeout;
+    while (!processHasExited(pid))
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            std::cout << "\n";
+            std::cerr << "The daemon (PID " << pid << ") has not exited after "
+                      << kStopTimeout.count() << " seconds.\n"
+                      << "Its PID file is left in place, so a new daemon will not start alongside it.\n"
+                      << "If it is stuck, force it with:  kill -9 " << pid
+                      << "   (anything copied since it started will not be saved)\n";
+            return EXIT_FAILURE;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    // The daemon removes its own socket on the way out, and a new daemon
+    // clears any stale one at startup, so the socket is not touched here:
+    // deleting it from outside is exactly what could hit a newer daemon's.
+    removePidFileIfStillNames(pid);
+    std::cout << " stopped.\n";
+    return EXIT_SUCCESS;
 }
 
 void Service::runRequestServer(ClipboardManager &manager)

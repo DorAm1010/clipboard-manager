@@ -145,6 +145,49 @@ jobs:
                       fi
                       echo "IPC round-trip OK"
 
+                      # Back-to-back restart. A copy captured but not yet
+                      # saved must survive it, and the new daemon must be
+                      # reachable. When --kill returned before the daemon had
+                      # exited, the new daemon read the history before the old
+                      # one saved it (losing such a copy every time), and the
+                      # old one could delete the new one's socket on its way
+                      # out.
+                      marker="restart-marker-$RANDOM"
+                      printf "%s" "$marker" | xclip -selection clipboard
+                      captured=0
+                      for _ in $(seq 1 20); do
+                          if ./build/clipboard-manager --history 2>/dev/null | grep -q "$marker"; then
+                              captured=1
+                              break
+                          fi
+                          sleep 0.25
+                      done
+                      if [ "$captured" -ne 1 ]; then
+                          echo "The daemon never captured the marker copy."
+                          exit 1
+                      fi
+
+                      ./build/clipboard-manager --kill && ./build/clipboard-manager -d
+
+                      reachable=0
+                      for _ in $(seq 1 20); do
+                          if ./build/clipboard-manager --history >restart.txt 2>/dev/null; then
+                              reachable=1
+                              break
+                          fi
+                          sleep 0.5
+                      done
+                      if [ "$reachable" -ne 1 ]; then
+                          echo "The restarted daemon never became reachable over IPC."
+                          exit 1
+                      fi
+                      if ! grep -q "$marker" restart.txt; then
+                          echo "A copy captured before the restart was lost."
+                          exit 1
+                      fi
+                      pid=$(cat "$pidfile")
+                      echo "Back-to-back restart OK (copy kept, daemon reachable)"
+
                       ./build/clipboard-manager --kill
 
                       # Poll rather than sleeping a fixed second: a clean

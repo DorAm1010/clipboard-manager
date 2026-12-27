@@ -256,36 +256,50 @@ int Service::stop()
         return EXIT_FAILURE;
     }
 
-    DWORD pid;
+    DWORD pid = 0;
     pid_file >> pid;
     pid_file.close();
 
-    // Open the running process with termination rights.
-    HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    // SYNCHRONIZE lets us wait on the handle for the process to be gone.
+    HANDLE hProcess = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
     if (hProcess == NULL)
     {
-        std::cerr << "Failed to open process. It may have already exited.\n";
-        std::remove(Service::pidFilePath().c_str());
+        std::cerr << "The daemon (PID " << pid << ") is not running; removing its stale files.\n";
         std::remove(portFilePath().c_str());
+        std::remove(Service::pidFilePath().c_str());
         return EXIT_FAILURE;
     }
 
-    // Windows has no SIGTERM; TerminateProcess is the closest equivalent. The
-    // daemon leaves no socket file behind (loopback TCP), so the only cleanup
-    // needed is the PID and port files — both are ordinary files that remove()
-    // can delete.
-    if (TerminateProcess(hProcess, 0))
+    // Windows has no SIGTERM; TerminateProcess is the closest equivalent. It
+    // returns once termination has been requested, not once the process has
+    // gone, so wait for that before reporting success — the PID file stays
+    // until then, so `clipboard-manager -d` cannot start a second daemon
+    // alongside one that is still exiting.
+    if (!TerminateProcess(hProcess, 0))
     {
-        std::cout << "Daemon stopped successfully.\n";
+        std::cerr << "Failed to terminate the daemon (PID " << pid << ").\n";
         CloseHandle(hProcess);
-        std::remove(Service::pidFilePath().c_str()); // Clean up PID file
-        std::remove(portFilePath().c_str());         // Clean up port/token file
-        return EXIT_SUCCESS;
+        return EXIT_FAILURE;
     }
 
-    std::cerr << "Failed to terminate process.\n";
+    std::cout << "Stopping the daemon (PID " << pid << ")..." << std::flush;
+    const DWORD waited = WaitForSingleObject(hProcess, 10000);
     CloseHandle(hProcess);
-    return EXIT_FAILURE;
+    if (waited != WAIT_OBJECT_0)
+    {
+        std::cout << "\n";
+        std::cerr << "The daemon (PID " << pid << ") has not exited after 10 seconds.\n"
+                  << "Its PID file is left in place, so a new daemon will not start alongside it.\n";
+        return EXIT_FAILURE;
+    }
+
+    // A terminated process runs none of its own cleanup, so its port file is
+    // removed here. That is safe: no newer daemon can have written one, since
+    // the PID file has blocked `-d` until now.
+    std::remove(portFilePath().c_str());
+    std::remove(Service::pidFilePath().c_str());
+    std::cout << " stopped.\n";
+    return EXIT_SUCCESS;
 }
 
 void Service::runRequestServer(ClipboardManager &manager)

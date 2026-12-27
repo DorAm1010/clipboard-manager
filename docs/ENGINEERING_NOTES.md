@@ -182,6 +182,47 @@ CSI to a terminal reading 8-bit, and an earlier byte-level version let it
 through. Interactive `p N` still prints the full text raw, since that output
 is the paste.
 
+### `--kill` returned before the daemon had exited
+
+It sent the stop signal and immediately deleted the daemon's PID and socket
+files, while the daemon still needed about a second and a half to shut down
+(its request server notices the stop on a one-second poll, and the history is
+saved last). So `--kill && -d` — the restart the app's own error message
+recommends — started a second daemon alongside the first:
+
+- **The new daemon read the history before the old one saved it.** Because
+  history is saved at shutdown, everything copied since the old daemon
+  started was lost, every time. Measured in a Linux container: a copy made
+  just before restarting survived 0 of 10 restarts.
+- **The old daemon's cleanup could delete the new daemon's socket file**,
+  leaving it running but unreachable (`--history` and `--clear` fail until
+  the next restart, and that restart can repeat it). 1 of 10 in the same
+  test; the user hit it on the first try on macOS. How often it happens
+  depends on which thread receives the signal: if it lands on the request
+  server's thread, poll() returns at once and the socket is removed before
+  the new daemon creates one.
+
+`--kill` now waits (up to 10s) until the process has gone, then removes the
+PID file only if it still names that process, and never touches the socket —
+the daemon removes its own, and a new daemon clears a stale one at startup.
+Until the process has gone the PID file stays, so `-d` refuses to start a
+second daemon. With this change: 10/10 reachable, 10/10 copies kept. CI now
+runs a back-to-back restart with a copy made just before it, and that check
+was confirmed to fail against the previous `--kill`.
+
+A zombie counts as exited. A detached daemon is reparented to init, and in a
+container whose init never reaps, the exited daemon stays a zombie — which
+`kill(pid, 0)` reports as alive. Without reading the state from
+`/proc/<pid>/stat`, `--kill` waited the full 10s there and then wrongly
+called the daemon stuck.
+
+**Open on Windows:** `--kill` uses `TerminateProcess`, which skips the
+daemon's shutdown, and the history is only saved at shutdown. So on Windows
+every `--kill` discards everything copied since the daemon started. Found by
+reading the code; not reproduced on Windows hardware. `--kill` there now
+waits for the process to be gone, but a graceful stop needs a separate
+mechanism (for example a "stop" request over the authenticated IPC channel).
+
 ## macOS
 
 ### `fork()` without `exec()` pegged a full CPU core
