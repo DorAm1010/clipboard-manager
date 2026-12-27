@@ -121,6 +121,67 @@ platform conversions are not covered by CI: they were checked by hand on
 macOS against the real pasteboard; Linux and Windows are compiled in CI but
 their image paths need a manual copy/paste check.
 
+### Deleting entries: a versioned snapshot, then all or nothing
+
+Positions in the history are only meaningful at a moment in time: every new
+copy pushes every entry down by one. The CLI shows a numbered preview and
+asks for confirmation, which can take seconds — long enough for a copy to
+land and make "entry 3" a different entry. The same stale-index problem
+paste-by-index had, with a worse outcome.
+
+So the history carries a version, incremented by every mutation (load,
+capture, promotion, both paste paths, clear, removal).
+`removeEntries(indices, version)` refuses with `HistoryChanged` if the version
+moved since the snapshot the indices were resolved against. The alternative
+— resolving numbers to entry keys and deleting by key — would also be
+correct, but a text entry's key is its full text, which can be megabytes.
+
+Selection is all or nothing at every layer: one out-of-range or malformed
+item refuses the whole request. Partial application would leave the user
+guessing what happened.
+
+### The history is saved after every deletion, atomically
+
+The daemon used to write `history.txt` only at clean shutdown. For deletion
+that is wrong: the usual reason to delete an entry is that it is a secret,
+and it would linger in the file until shutdown — or reappear on the next
+start if the daemon were killed. Deletions are therefore saved immediately,
+which made `saveHistory()` run often enough that a crash mid-write matters:
+it now writes a temporary file (owner-only permissions set before any
+content) and renames it over the original.
+
+### The CLI asks the daemon first, then falls back to the file
+
+A running daemon owns the history in memory and overwrites the file when it
+saves, so a change made to the file underneath it would be undone. The PID
+file cannot decide this alone: `--foreground` writes none. So the CLI tries
+IPC first; only if nothing answers does it check the PID file, to tell "not
+running" (edit the file) from "running but not answering" (touch nothing,
+exit 1). Accepted race: a daemon starting during an offline edit can load the
+old file first. Not handled: interactive mode also holds the history in
+memory and saves at exit, so an offline deletion made while it is open is
+undone when it quits.
+
+### Interactive search results were numbered 1..N
+
+…while `p N` acts on history position N, so `p 2` after a search pasted the
+second history entry, not the second result. Harmless enough for paste; with
+`c N` it would delete the wrong entry. Listings that show a subset (search
+results, deletion previews) now number rows by their real history position.
+
+### Clipboard text is untrusted when printed to a terminal
+
+Any application can put anything on the clipboard. Printed raw, escape
+sequences in an entry could move the cursor and overwrite lines — redrawing
+a deletion preview so it no longer shows what is being confirmed — retitle
+the window, or write the clipboard via OSC 52. `CliTable::truncate()` decodes
+strict UTF-8 and replaces C0 controls with Control Pictures (ESC → ␛), DEL
+with ␡, and C1 controls, bidi overrides and malformed bytes with U+FFFD. It
+works on code points, not bytes: a lone 0x9B is invalid UTF-8 but a one-byte
+CSI to a terminal reading 8-bit, and an earlier byte-level version let it
+through. Interactive `p N` still prints the full text raw, since that output
+is the paste.
+
 ## macOS
 
 ### `fork()` without `exec()` pegged a full CPU core
@@ -247,6 +308,29 @@ engineer around — no portable API exists.
 ---
 
 ## Windows
+
+### One request per connection, bounded in time
+
+The IPC server serves one connection at a time, so any single client can
+stall every later request and the daemon's own shutdown. A per-read timeout
+is not enough: a client sending one byte just inside each timeout holds the
+loop as long as it likes. The whole request must now arrive within one 2s
+deadline (poll on the remaining time), and a send timeout stops a client that
+asks for a large reply and never reads it. Measured with a 10 MB history: a
+normal request issued while such a client was connected waited 11.6s before
+(the length of the test), 1.5–3.6s after. This matters most on Windows, where
+any local process can reach the loopback port and the token can only be
+checked once the request line has arrived.
+
+### `SO_NOSIGPIPE` on macOS
+
+macOS has no `MSG_NOSIGNAL`, so it falls back to 0, and a `send()` to a peer
+that has gone raises SIGPIPE — whose default action terminates the daemon.
+Confirmed with a minimal program (exit 141), and that `SO_NOSIGPIPE` turns it
+into an ordinary EPIPE. A daemon crash could not be reproduced end to end: a
+client that closes with unread data produces a connection reset, which
+raises no signal. Kept as the documented equivalent of Linux's flag rather
+than as a fix for an observed crash.
 
 ### Loopback TCP instead of `AF_UNIX`
 
@@ -390,12 +474,37 @@ orphans. Under a normal init — or `docker run --init` — the process is reape
 properly. Clean shutdown takes ~1.5s, because the IPC accept loop waits on a
 1-second `poll()` timeout before re-checking the stop flag.
 
-### `--history` exits 0 even when it fails
+### `--history` used to exit 0 even when it failed
 
-It reports "Failed to connect to daemon socket" on stdout but still returns 0,
-so exit status proves nothing. Any check must inspect the output. The socket
-is bound on a background thread and is not ready the instant the PID file
-appears, so a retry loop is required.
+It printed "Failed to connect to daemon socket" and returned success, so CI's
+IPC readiness check grepped for that text. Since `--history` learned to read
+the saved file when no daemon runs, that text no longer appears. It now exits
+1 when a daemon is running but not answering, and CI checks the exit status
+plus the absence of the "not running" fallback note, so a regression in the
+fallback cannot pass for a successful round trip. The socket is still bound
+on a background thread after the PID file appears, so the retry loop stays.
+
+### Mutation testing found two races in the poller test
+
+The test for "a deleted entry still on the clipboard is not re-captured"
+passed even with the behaviour deliberately broken. It deleted the entry
+straight after starting the poller thread, and the poller's startup records
+the current clipboard as already seen — when that ran after the deletion it
+silently undid the mutation. The first fix then failed every time for the
+opposite reason: a value set before the poller has started is recorded as
+already seen and never captured. The test now offers a fresh value until one
+is captured, proving the poller is running before relying on it.
+
+Every new suite was checked this way: break a behaviour on purpose, confirm a
+test fails. Beware GNU Make 3.81 (macOS) comparing timestamps to the second —
+a file restored within the same second as the mutated build is not
+recompiled, so the "restored" run uses the mutated binary.
+
+### C++ hex escapes are greedy
+
+`"\x07b"` is one byte, 0x7B, not BEL followed by `b`; `"\xac10"` does not
+compile. Split the literal (`"\x07" "b"`) whenever a hex escape is followed by
+a hex digit. This bit the terminal-sanitiser tests twice.
 
 ### `--foreground` skips `daemonize()` entirely
 

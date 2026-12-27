@@ -115,7 +115,8 @@ namespace HistoryCommands
         std::ostream &out;
         std::ostream &err;
         bool inputIsTerminal = false; ///< Whether a confirmation can be asked.
-        bool color = false;           ///< Whether to colour messages.
+        bool errColor = false;        ///< Whether `err` is a terminal that takes colour.
+        bool outColor = false;        ///< Whether `out` is a terminal that takes colour.
     };
 
     /// `--history`: print the history as a numbered table. Returns an exit code.

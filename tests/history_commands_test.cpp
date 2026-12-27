@@ -85,7 +85,7 @@ namespace
         std::istringstream in;
         std::ostringstream out;
         std::ostringstream err;
-        HistoryCommands::Io io{in, out, err, /*inputIsTerminal=*/true, /*color=*/false};
+        HistoryCommands::Io io{in, out, err, /*inputIsTerminal=*/true, /*errColor=*/false, /*outColor=*/false};
         int exitCode = -1;
 
         explicit Run(const std::vector<std::string> &history = kFive, const std::string &input = "")
@@ -239,6 +239,8 @@ int main()
         check(run.exitCode == 1 && contents(run.manager).size() == 5,
               "anything but yes declines (answer: \"" + answer + "\")");
         check(!run.fileWritten(), "a declined deletion does not touch the file");
+        check(contains(run.out.str(), "Nothing was deleted."),
+              "a declined deletion says so (answer: \"" + answer + "\")");
     }
     {
         Run run;
@@ -294,7 +296,7 @@ int main()
         RacingStore store(manager, path);
         std::istringstream in;
         std::ostringstream out, err;
-        HistoryCommands::Io io{in, out, err, true, false};
+        HistoryCommands::Io io{in, out, err, true, false, false};
 
         const int code = HistoryCommands::clear(store, {Target::Numbers, "2", true}, io);
         check(code == 1, "a deletion against a changed history fails");
@@ -332,6 +334,27 @@ int main()
         check(contains(shown, "c d"), "a tab becomes a space");
         check(CliTable::truncate("café ⏎ naïve", 200) == "café ⏎ naïve", "ordinary UTF-8 is untouched");
         check(CliTable::truncate("line1\nline2", 200) == "line1⏎line2", "line breaks still become ⏎");
+
+        // Judged per code point under strict UTF-8, never per byte.
+        auto clean = [](const std::string &in)
+        {
+            const std::string out = CliTable::truncate(in, 500);
+            for (unsigned char c : out)
+                if (c < 0x20 || c == 0x7F)
+                    return false;
+            return out.find("\xc2\x80") == std::string::npos && out.find('\x9b') == std::string::npos;
+        };
+        check(clean("a\x9b" "31mb"), "a lone 0x9B (invalid UTF-8, an 8-bit CSI) is not passed through");
+        check(CliTable::truncate("a\x9b" "31mb", 50) == "a\xEF\xBF\xBD" "31mb", "and becomes U+FFFD");
+        check(clean(std::string(40, '\x80')), "a run of stray continuation bytes is replaced");
+        check(CliTable::truncate(std::string(3, '\x80'), 50) == "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD",
+              "each stray byte becomes one visible U+FFFD (so it also takes up a column)");
+        check(CliTable::truncate("x\xe2\x82", 50) == "x\xEF\xBF\xBD\xEF\xBF\xBD", "a sequence cut off at the end is replaced");
+        check(CliTable::truncate("\xc0\xaf", 50) == "\xEF\xBF\xBD\xEF\xBF\xBD", "an overlong encoding is replaced");
+        check(CliTable::truncate("\xed\xa0\x80", 50).find("\xed\xa0") == std::string::npos, "a UTF-16 surrogate is replaced");
+        check(CliTable::truncate("\xe2\x80\xae" "evil", 50) == "\xEF\xBF\xBD" "evil", "a bidi override (U+202E) is replaced");
+        check(CliTable::truncate("\xf0\x9f\x98\x80 ok", 50) == "\xf0\x9f\x98\x80 ok", "a valid 4-byte character is kept");
+        check(CliTable::truncate("\xe2\x82\xac" "10", 50) == "\xe2\x82\xac" "10", "a valid 3-byte character is kept");
 
         // The deletion preview is where this matters most: an entry must not
         // be able to redraw the preview the user is confirming.

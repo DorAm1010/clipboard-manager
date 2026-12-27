@@ -26,6 +26,8 @@
 
 // For closing stdin from the signal handler (see handleSignal).
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h> // SetConsoleOutputCP
 #include <io.h> // _close
 #else
 #include <unistd.h> // close, STDIN_FILENO
@@ -403,7 +405,8 @@ HistoryCommands::Io terminalIo()
 {
     return HistoryCommands::Io{std::cin, std::cout, std::cerr,
                                ISATTY(0) != 0,  // can a confirmation be asked?
-                               ISATTY(2) != 0}; // messages go to stderr
+                               ISATTY(2) != 0,  // colour for stderr
+                               ISATTY(1) != 0}; // colour for stdout
 }
 
 /**
@@ -432,6 +435,23 @@ std::unique_ptr<HistoryCommands::Store> openHistoryStore(HistoryCommands::Io &io
 }
 
 /**
+ * @brief Whether --clear / -C was followed by an explicitly empty argument
+ *        ("-C \"\"" or "--clear="), as opposed to no argument at all.
+ */
+bool clearValueWasExplicitlyEmpty(int argc, char *argv[])
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string arg = argv[i];
+        if (arg == "--clear=")
+            return true;
+        if ((arg == "-C" || arg == "--clear") && i + 1 < argc && argv[i + 1][0] == '\0')
+            return true;
+    }
+    return false;
+}
+
+/**
  * @brief Program entry point.
  *
  * Orchestrates three cooperating components:
@@ -457,12 +477,27 @@ int main(int argc, char *argv[])
     bool history_mode{false};
     bool foreground_mode{false};
     bool check_config_mode{false};
+    std::string clear_spec;
+    std::string clear_matching_text;
+    bool assume_yes{false};
 
     auto d_flag = app.add_flag("-d,--daemon", daemon_mode, "Run app as a background daemon");
     auto s_flag = app.add_flag("-k,--kill", stop_mode, "kill the running daemon process");
     auto history_flag = app.add_flag("-H,--history", history_mode, "Show the clipboard history and exit");
     auto check_config_flag = app.add_flag("-c,--check-config", check_config_mode,
                                           "Show the config file path and which hotkey is in effect, then exit");
+    auto clear_opt = app.add_option(
+                            "-C,--clear", clear_spec,
+                            "Delete history entries: a number (3), a range (2-5) or a list "
+                            "(1,3,5-7), numbered as in --history. With no value, deletes "
+                            "everything. Shows what will go and asks first.")
+                         ->expected(0, 1);
+    auto clear_matching_opt = app.add_option(
+        "--clear-matching", clear_matching_text,
+        "Delete every entry containing TEXT (case-insensitive, as the popup's search). "
+        "Shows what will go and asks first.");
+    app.add_flag("-y,--yes", assume_yes, "With --clear or --clear-matching: delete without asking");
+
     // Debug aid: run the daemon's logic (polling + IPC + hotkey) WITHOUT
     // forking/detaching, so stdout/stderr stay attached to the terminal.
     // Real `--daemon` redirects them to /dev/null (see Service::daemonize()),
@@ -481,9 +516,33 @@ int main(int argc, char *argv[])
     check_config_flag->excludes(d_flag);
     check_config_flag->excludes(s_flag);
     check_config_flag->excludes(history_flag);
+    for (CLI::Option *other : {d_flag, s_flag, history_flag, check_config_flag, clear_matching_opt})
+    {
+        clear_opt->excludes(other);
+    }
+    for (CLI::Option *other : {d_flag, s_flag, history_flag, check_config_flag})
+    {
+        clear_matching_opt->excludes(other);
+    }
 
     // Enforce parsing constraints rules cleanly
     CLI11_PARSE(app, argc, argv);
+
+#ifdef _WIN32
+    // The CLI prints UTF-8 (table borders, ✔/✖, the ⏎ marker). Without this
+    // the Windows console interprets it in the legacy code page and shows
+    // mojibake.
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+
+    const bool clear_mode = clear_opt->count() > 0;
+    const bool clear_matching_mode = clear_matching_opt->count() > 0;
+
+    if (assume_yes && !clear_mode && !clear_matching_mode)
+    {
+        std::cerr << "--yes only applies to --clear and --clear-matching.\n";
+        return 1;
+    }
 
 #if defined(__APPLE__)
     // A double-clicked .app bundle is launched with no arguments and no
@@ -491,7 +550,8 @@ int main(int argc, char *argv[])
     // that case so the packaged app works without the user needing to know
     // about -d. A plain no-argument invocation from a real terminal still
     // gets the interactive CLI, since stdin is a tty there.
-    if (!daemon_mode && !stop_mode && !history_mode && !isatty(fileno(stdin)))
+    if (!daemon_mode && !stop_mode && !history_mode && !check_config_mode &&
+        !clear_mode && !clear_matching_mode && !isatty(fileno(stdin)))
     {
         daemon_mode = true;
     }
@@ -510,6 +570,40 @@ int main(int argc, char *argv[])
         return Service::stop();
     }
     // After CLI11_PARSE:
+    if (clear_mode || clear_matching_mode)
+    {
+        HistoryCommands::ClearRequest request;
+        request.assumeYes = assume_yes;
+        if (clear_matching_mode)
+        {
+            request.target = HistoryCommands::Target::Matching;
+            request.argument = clear_matching_text;
+        }
+        else if (clear_spec.empty())
+        {
+            // A bare --clear means everything, but an explicitly empty value
+            // (typically an unset shell variable: --clear "$N") must not
+            // silently become "everything". CLI11 reports both as an empty
+            // string, so look at what was actually typed.
+            if (clearValueWasExplicitlyEmpty(argc, argv))
+            {
+                std::cerr << "--clear was given an empty value. To delete everything, "
+                             "use --clear with no value.\n";
+                return 1;
+            }
+            request.target = HistoryCommands::Target::All;
+        }
+        else
+        {
+            request.target = HistoryCommands::Target::Numbers;
+            request.argument = clear_spec;
+        }
+
+        HistoryCommands::Io io = terminalIo();
+        auto store = openHistoryStore(io);
+        return store ? HistoryCommands::clear(*store, request, io) : 1;
+    }
+
     if (history_mode)
     {
         HistoryCommands::Io io = terminalIo();

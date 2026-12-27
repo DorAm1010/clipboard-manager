@@ -66,7 +66,8 @@ build\Release\clipboard-manager.exe  # Windows
 ```bash
 clipboard-manager -d          # start the background daemon
 clipboard-manager -d --foreground  # same, but keep logs on this terminal (debugging)
-clipboard-manager -H          # print current history and exit
+clipboard-manager -H          # print the numbered history and exit
+clipboard-manager -C 3        # delete entries (see "Deleting history entries")
 clipboard-manager --kill      # stop the running daemon
 clipboard-manager             # interactive terminal mode (no daemon needed)
 clipboard-manager --check-config   # show the config path and active hotkey
@@ -91,6 +92,42 @@ Not sure what is active? Run `clipboard-manager --check-config`.
 - **Left/Right** flip pages
 - **"s"** jumps focus to the search box; type to filter live
 - **Escape**, or clicking outside the popup, dismisses it
+
+### Deleting history entries
+
+`--history` (`-H`) numbers every entry, newest first — the same order as the
+popup. Use those numbers with `--clear` (`-C`):
+
+```bash
+clipboard-manager -C 3          # entry 3
+clipboard-manager -C 2-5        # entries 2 through 5, inclusive
+clipboard-manager -C 1,3,7-9    # any mix of numbers and ranges
+clipboard-manager -C            # everything
+clipboard-manager --clear-matching password   # every entry containing "password"
+```
+
+Every form shows exactly which entries will be deleted and asks
+`[y/N]` first; add `-y` / `--yes` to skip the question (required when input is
+not a terminal, e.g. in a script).
+
+- **All or nothing.** If any number is outside the history — say `-C 11` when
+  there are 10 entries, or `-C 8-12` — nothing is deleted and the valid range
+  is shown. Input that is not a number or range (`abc`, `5-3`, `1,,2`) is
+  rejected the same way.
+- **The numbers you saw are the numbers that get deleted.** Each new copy
+  pushes every entry down by one, so if something is copied between the
+  preview and your "y", the deletion is refused and you are asked to run it
+  again, rather than removing a different entry.
+- **Search** matches the way the popup's search does: case-insensitive, any
+  part of the text.
+- **It works whether or not the daemon is running.** With the daemon running
+  the change goes through it; otherwise the saved history file is edited
+  directly. Either way it is written to disk immediately, so a deleted entry
+  (a password copied by mistake, say) does not linger in `history.txt`.
+- Deleting an entry does not change what is on your clipboard right now, and
+  that text is not re-recorded. Copying it again adds it back as normal.
+- Exit status is 0 only when something was deleted (or `-C` found the history
+  already empty), so scripts can tell.
 
 ### Configuring the hotkey
 

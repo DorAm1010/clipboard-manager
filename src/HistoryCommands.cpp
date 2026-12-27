@@ -123,7 +123,7 @@ namespace HistoryCommands
 
         void fail(Io &io, const std::string &headline)
         {
-            io.err << (io.color ? kRed : "") << "✖ " << (io.color ? kReset : "") << headline << "\n";
+            io.err << (io.errColor ? kRed : "") << "✖ " << (io.errColor ? kReset : "") << headline << "\n";
         }
 
         void detail(Io &io, const std::string &line)
@@ -198,7 +198,8 @@ namespace HistoryCommands
             std::string answer;
             if (!std::getline(io.in, answer))
             {
-                io.out << "\n";
+                // End of input (Ctrl+D) is a "no", and says so like one.
+                io.out << "\n" << kNothingDeleted << "\n";
                 return false;
             }
             const std::string a = lower(trim(answer));
@@ -321,7 +322,7 @@ namespace HistoryCommands
         switch (store.remove(indices, snap.version))
         {
         case RemoveOutcome::Removed:
-            io.out << (io.color ? kGreen : "") << "✔ " << (io.color ? kReset : "")
+            io.out << (io.outColor ? kGreen : "") << "✔ " << (io.outColor ? kReset : "")
                    << "Deleted " << entries(indices.size()) << ".\n";
             return 0;
         case RemoveOutcome::HistoryChanged:

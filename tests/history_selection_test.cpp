@@ -15,6 +15,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -105,6 +107,55 @@ namespace
         }
         manager.loadHistory(path.string());
         std::remove(path.string().c_str());
+    }
+
+    // A manager whose system clipboard is a string the test controls, so the
+    // real poller can run without touching the user's clipboard.
+    class FakeClipboardManager : public ClipboardManager
+    {
+    public:
+        using ClipboardManager::ClipboardManager;
+
+        void setClipboard(const std::string &text)
+        {
+            std::lock_guard<std::mutex> lock(m_clipMutex);
+            m_clip = text;
+        }
+
+    protected:
+        std::string readClipboard() override
+        {
+            std::lock_guard<std::mutex> lock(m_clipMutex);
+            return m_clip;
+        }
+        void writeClipboard(const std::string &text) override { setClipboard(text); }
+        std::string readClipboardImage() override { return {}; }
+        void writeClipboardImage(const std::string &) override {}
+
+    private:
+        std::mutex m_clipMutex;
+        std::string m_clip;
+    };
+
+    bool hasEntry(const ClipboardManager &manager, const std::string &content)
+    {
+        for (const auto &entry : manager.history())
+            if (entry.content == content)
+                return true;
+        return false;
+    }
+
+    // Polls until `condition` holds or a generous timeout passes.
+    template <typename Condition>
+    bool eventually(Condition condition)
+    {
+        for (int i = 0; i < 200; ++i)
+        {
+            if (condition())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return condition();
     }
 
     std::vector<std::string> contents(const ClipboardManager &manager)
@@ -226,6 +277,55 @@ int main()
         before = manager.snapshot().version;
         seed(manager, {"x", "y"});
         check(manager.snapshot().version != before, "loadHistory changes the version");
+    }
+
+    // ── Deleting what is still on the clipboard ──────────────────────────
+    {
+        // The deleted entry must not be re-captured by the poller just
+        // because it is still on the system clipboard; copying it again
+        // later must add it back as usual.
+        //
+        // The secret is captured by the running poller before it is deleted,
+        // so the deletion happens in steady state. Deleting straight after
+        // start() would race the poller's own startup, which records the
+        // current clipboard as already seen and would mask a regression.
+        FakeClipboardManager manager(50, 5);
+        seed(manager, {"older"});
+        manager.setClipboard("older");
+        std::thread poller([&manager] { manager.start(); });
+
+        // At startup the poller records whatever is on the clipboard as
+        // already seen, so a value set before it has started is never
+        // captured. Offering a new value each time until one is captured
+        // proves it is polling before the test relies on it.
+        int warmups = 0;
+        check(eventually([&]
+                         {
+                             manager.setClipboard("warmup " + std::to_string(++warmups));
+                             std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                             const auto h = manager.history();
+                             return !h.empty() && h.front().content.rfind("warmup", 0) == 0;
+                         }),
+              "the poller starts");
+
+        manager.setClipboard("secret");
+        check(eventually([&] { return hasEntry(manager, "secret"); }), "the poller captures the secret");
+
+        check(manager.removeEntries({0}, manager.snapshot().version) == RemoveStatus::Removed,
+              "the entry on the clipboard can be deleted");
+        std::this_thread::sleep_for(std::chrono::milliseconds(150)); // ~30 polls
+        check(!hasEntry(manager, "secret"), "a deleted entry is not re-captured from the clipboard");
+
+        manager.setClipboard("something else");
+        check(eventually([&] { return hasEntry(manager, "something else"); }),
+              "the poller is running (so the check above was not vacuous)");
+
+        manager.setClipboard("secret");
+        check(eventually([&] { return hasEntry(manager, "secret"); }),
+              "copying the deleted text again adds it back");
+
+        manager.stop();
+        poller.join();
     }
 
     // ── Snapshot wire format ─────────────────────────────────────────────
