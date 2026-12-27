@@ -105,6 +105,34 @@ struct ClipboardEntry
     static std::string textKey(const std::string &text);
 };
 
+// ─── HistorySnapshot ──────────────────────────────────────────────────────────
+
+/**
+ * @brief A copy of the history together with the version it was taken at.
+ *
+ * The version is what makes acting on a snapshot safe. Positions in the
+ * history shift whenever anything changes it (a new copy pushes every entry
+ * down by one), so a caller that shows the user "entry 3" and later deletes
+ * "entry 3" must be able to tell whether entry 3 is still the same entry.
+ * ClipboardManager::removeEntries() refuses when the version has moved on.
+ */
+struct HistorySnapshot
+{
+    /// Incremented by every change to the history. Only equality is meaningful.
+    std::uint64_t version = 0;
+
+    /// Newest first, the same order as ClipboardManager::history().
+    std::deque<ClipboardEntry> entries;
+};
+
+/// Outcome of ClipboardManager::removeEntries().
+enum class RemoveStatus
+{
+    Removed,        ///< Every requested entry was deleted.
+    HistoryChanged, ///< The history changed since the caller's snapshot; nothing deleted.
+    OutOfRange,     ///< An index was past the end of the history; nothing deleted.
+};
+
 // ─── ClipboardManager ─────────────────────────────────────────────────────────
 
 /**
@@ -300,6 +328,59 @@ public:
     bool pasteEntryByKey(const std::string &key);
 
     /**
+     * @brief The history and its current version, taken atomically.
+     */
+    HistorySnapshot snapshot() const;
+
+    /**
+     * @brief Delete the entries at the given positions, all or nothing.
+     *
+     * @param indices          Zero-based positions in MRU order (0 = newest).
+     *                         Order and duplicates do not matter.
+     * @param expectedVersion  The version of the snapshot the caller resolved
+     *                         @p indices against. If the history has changed
+     *                         since, the positions may now name different
+     *                         entries, so nothing is deleted.
+     * @return                 Removed on success; otherwise nothing was deleted.
+     *
+     * Deleting the entry that is still on the system clipboard does not cause
+     * the poller to re-capture it: the poller compares against the last value
+     * it saw, not against the history. Copying it again re-adds it as usual.
+     */
+    RemoveStatus removeEntries(const std::vector<std::size_t> &indices, std::uint64_t expectedVersion);
+
+    /// The history limit this manager was constructed with.
+    std::size_t maxHistory() const { return m_maxHistory; }
+
+    /**
+     * @brief Whether @p entry matches a search for @p keyword.
+     *
+     * The single definition of "matches", shared by search() and by
+     * delete-by-search, so both always select the same entries:
+     * case-insensitive substring match on the entry's content (an image
+     * entry's content is its descriptive label).
+     */
+    static bool matchesSearch(const ClipboardEntry &entry, const std::string &keyword);
+
+    /**
+     * @brief Serialize a snapshot for sending to another process.
+     *
+     * Format: a first line "V <version>", then one "TIMESTAMP|content" line
+     * per entry with newlines escaped, newest first. Image entries carry their
+     * label as content, not their pixels — the receiver only displays and
+     * selects entries, it never pastes them.
+     */
+    std::string serializeSnapshot() const;
+
+    /**
+     * @brief Parse the output of serializeSnapshot().
+     *
+     * @return false if @p wire is not a snapshot (missing or malformed
+     *         version line). Malformed entry lines are skipped.
+     */
+    static bool parseSnapshot(const std::string &wire, HistorySnapshot &out);
+
+    /**
      * @brief Serialize the current history into a string.
      *
      * @return A string representation of the history, suitable for saving to a file.
@@ -415,6 +496,10 @@ private:
     /// Storing this avoids firing the callback when the clipboard content
     /// is re-read but has not actually changed since the last poll.
     std::string m_lastSeen;
+
+    /// See HistorySnapshot::version. Guarded by m_mutex; incremented by every
+    /// change to m_history.
+    std::uint64_t m_version = 0;
 
     /// Bounded history of captured clipboard entries, oldest first.
     std::deque<ClipboardEntry> m_history;

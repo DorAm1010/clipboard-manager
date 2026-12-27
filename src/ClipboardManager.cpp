@@ -145,38 +145,58 @@ void ClipboardManager::saveHistory(const std::string &path) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    std::ofstream outFile(path);
-
-    if (!outFile)
+    // Written to a temporary file and renamed over the real one, so a crash
+    // or full disk mid-write leaves the previous history intact rather than a
+    // truncated file. This matters because the history is saved after every
+    // deletion, not only at shutdown.
+    const std::string tempPath = path + ".tmp";
     {
-        return;
-    }
-
-    for (const auto &entry : m_history)
-    {
-        if (entry.isImage())
+        std::ofstream outFile(tempPath, std::ios::trunc);
+        if (!outFile)
         {
-            outFile << "I|" << std::chrono::system_clock::to_time_t(entry.timestamp)
-                    << "|" << ImageData::base64Encode(*entry.png) << "\n";
-            continue;
+            return;
         }
-        outFile << std::chrono::system_clock::to_time_t(entry.timestamp)
-                << "|" << escapeNewlines(entry.content)
-                << "\n";
+
+        // Clipboard history routinely contains secrets (passwords, tokens),
+        // so the file must be readable only by its owner (POSIX 0600). Set
+        // before any content is written. On Windows owner-only ACLs are
+        // managed differently and this is a best-effort no-op.
+        std::error_code ec;
+        std::filesystem::permissions(
+            tempPath,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::replace,
+            ec);
+
+        for (const auto &entry : m_history)
+        {
+            if (entry.isImage())
+            {
+                outFile << "I|" << std::chrono::system_clock::to_time_t(entry.timestamp)
+                        << "|" << ImageData::base64Encode(*entry.png) << "\n";
+                continue;
+            }
+            outFile << std::chrono::system_clock::to_time_t(entry.timestamp)
+                    << "|" << escapeNewlines(entry.content)
+                    << "\n";
+        }
+
+        outFile.flush();
+        if (!outFile)
+        {
+            outFile.close();
+            std::filesystem::remove(tempPath, ec);
+            return;
+        }
     }
 
-    outFile.close();
-
-    // Clipboard history routinely contains secrets (passwords, tokens), so the
-    // file must be readable only by its owner (POSIX 0600). std::filesystem is
-    // used so this stays cross-platform; on Windows owner-only ACLs are managed
-    // differently and this call is a best-effort no-op (errors are swallowed).
-    std::error_code ec;
-    std::filesystem::permissions(
-        path,
-        std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::replace,
-        ec);
+    std::error_code renameError;
+    std::filesystem::rename(tempPath, path, renameError);
+    if (renameError)
+    {
+        std::error_code ignored;
+        std::filesystem::remove(tempPath, ignored);
+    }
 }
 
 std::string ClipboardManager::serializeHistory() const
@@ -189,6 +209,108 @@ std::string ClipboardManager::serializeHistory() const
             << "|" << escapeNewlines(entry.content) << "\n";
     }
     return oss.str();
+}
+
+bool ClipboardManager::matchesSearch(const ClipboardEntry &entry, const std::string &keyword)
+{
+    return toLower(entry.content).find(toLower(keyword)) != std::string::npos;
+}
+
+HistorySnapshot ClipboardManager::snapshot() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return HistorySnapshot{m_version, m_history};
+}
+
+RemoveStatus ClipboardManager::removeEntries(const std::vector<std::size_t> &indices,
+                                             std::uint64_t expectedVersion)
+{
+    std::vector<std::size_t> sorted(indices);
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (m_version != expectedVersion)
+    {
+        return RemoveStatus::HistoryChanged;
+    }
+    if (!sorted.empty() && sorted.back() >= m_history.size())
+    {
+        return RemoveStatus::OutOfRange;
+    }
+
+    // Highest position first, so each erase leaves the positions still to be
+    // erased unchanged.
+    for (auto it = sorted.rbegin(); it != sorted.rend(); ++it)
+    {
+        m_history.erase(m_history.begin() + static_cast<std::ptrdiff_t>(*it));
+    }
+
+    // m_lastSeen is deliberately left alone: if the deleted entry is still on
+    // the system clipboard, the poller must not treat it as a fresh copy.
+    ++m_version;
+    return RemoveStatus::Removed;
+}
+
+std::string ClipboardManager::serializeSnapshot() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::ostringstream oss;
+    oss << "V " << m_version << "\n";
+    for (const auto &entry : m_history)
+    {
+        oss << std::chrono::system_clock::to_time_t(entry.timestamp)
+            << "|" << escapeNewlines(entry.content) << "\n";
+    }
+    return oss.str();
+}
+
+bool ClipboardManager::parseSnapshot(const std::string &wire, HistorySnapshot &out)
+{
+    std::istringstream in(wire);
+    std::string line;
+    if (!std::getline(in, line) || line.compare(0, 2, "V ") != 0)
+    {
+        return false;
+    }
+
+    HistorySnapshot parsed;
+    try
+    {
+        std::size_t consumed = 0;
+        parsed.version = std::stoull(line.substr(2), &consumed);
+        if (consumed != line.size() - 2)
+        {
+            return false;
+        }
+    }
+    catch (const std::exception &)
+    {
+        return false;
+    }
+
+    while (std::getline(in, line))
+    {
+        const std::size_t pipe = line.find('|');
+        if (pipe == std::string::npos)
+        {
+            continue;
+        }
+        try
+        {
+            const std::time_t timestamp = std::stoll(line.substr(0, pipe));
+            parsed.entries.emplace_back(unescapeNewlines(line.substr(pipe + 1)));
+            parsed.entries.back().timestamp = std::chrono::system_clock::from_time_t(timestamp);
+        }
+        catch (const std::exception &)
+        {
+            continue;
+        }
+    }
+
+    out = std::move(parsed);
+    return true;
 }
 
 void ClipboardManager::loadHistory(const std::string &path)
@@ -257,6 +379,7 @@ void ClipboardManager::loadHistory(const std::string &path)
         }
     }
     m_history = std::move(newHistory);
+    ++m_version;
     if (!m_history.empty())
     {
         // history[0] is the most-recently-used entry under MRU ordering.
@@ -276,15 +399,11 @@ std::vector<ClipboardEntry> ClipboardManager::search(const std::string &keyword)
 {
     std::vector<ClipboardEntry> results;
 
-    // Case-insensitive match: compare lowercased copies of both sides.
-    const std::string loweredKeyword = toLower(keyword);
-
-    // Lock the mutex to safely access m_history from this thread.
     std::lock_guard<std::mutex> lock(m_mutex);
 
     for (const auto &entry : m_history)
     {
-        if (toLower(entry.content).find(loweredKeyword) != std::string::npos)
+        if (matchesSearch(entry, keyword))
         {
             results.push_back(entry);
         }
@@ -384,6 +503,7 @@ void ClipboardManager::start()
                         promoted.timestamp = std::chrono::system_clock::now();
                         m_history.erase(it);
                         m_history.push_front(std::move(promoted));
+                        ++m_version;
                     }
                     else
                     {
@@ -395,6 +515,7 @@ void ClipboardManager::start()
                             m_history.pop_back();
                         }
                         m_history.push_front(std::move(current));
+                        ++m_version;
                         if (m_history.front().isImage())
                         {
                             enforceImageBudget();
@@ -442,6 +563,7 @@ bool ClipboardManager::pasteEntry(size_t index, std::string &outContent)
     entry.timestamp = std::chrono::system_clock::now();
     m_history.erase(m_history.begin() + static_cast<std::ptrdiff_t>(index));
     m_history.push_front(std::move(entry));
+    ++m_version;
 
     outContent = m_history.front().content;
     writeEntry(m_history.front());
@@ -480,6 +602,7 @@ void ClipboardManager::promoteAndWrite(std::deque<ClipboardEntry>::iterator it)
     entry.timestamp = std::chrono::system_clock::now();
     m_history.erase(it);
     m_history.push_front(std::move(entry));
+    ++m_version;
 
     writeEntry(m_history.front());
     m_lastSeen = m_history.front().key();
@@ -508,6 +631,7 @@ void ClipboardManager::clearHistory()
 
     std::lock_guard<std::mutex> lock(m_mutex);
     m_history.clear();
+    ++m_version;
 
     // Mark the text currently on the clipboard as already-seen so that
     // 'clear' stays cleared: the content still physically on the clipboard

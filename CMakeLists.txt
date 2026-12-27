@@ -27,6 +27,7 @@ set(CORE_SOURCES
     src/ClipboardManager.cpp
     src/ImageData.cpp
     src/PopupModel.cpp
+    src/HistorySelection.cpp
     src/platform/hotkey_spec.cpp
     src/platform/paths.cpp
 )
@@ -235,3 +236,13 @@ target_compile_options(image_entry_test PRIVATE ${PROJECT_WARNINGS})
 
 add_test(NAME image_entry COMMAND image_entry_test)
 set_tests_properties(image_entry PROPERTIES TIMEOUT 60)
+
+# Deleting history entries: the selection grammar shared by --clear, the
+# interactive `c` command and the daemon, plus versioned all-or-nothing
+# removal and the snapshot wire format.
+add_executable(history_selection_test tests/history_selection_test.cpp)
+target_link_libraries(history_selection_test PRIVATE clipboard_core)
+target_compile_options(history_selection_test PRIVATE ${PROJECT_WARNINGS})
+
+add_test(NAME history_selection COMMAND history_selection_test)
+set_tests_properties(history_selection PROPERTIES TIMEOUT 30)
