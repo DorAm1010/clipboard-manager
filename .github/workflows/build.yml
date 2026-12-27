@@ -150,7 +150,7 @@ jobs:
                       # reachable. When --kill returned before the daemon had
                       # exited, the new daemon read the history before the old
                       # one saved it (losing such a copy every time), and the
-                      # old one could delete the new one's socket on its way
+                      # old one could delete the socket of the new one on its way
                       # out.
                       marker="restart-marker-$RANDOM"
                       printf "%s" "$marker" | xclip -selection clipboard
