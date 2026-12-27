@@ -117,6 +117,10 @@ namespace HistoryCommands
         bool inputIsTerminal = false; ///< Whether a confirmation can be asked.
         bool errColor = false;        ///< Whether `err` is a terminal that takes colour.
         bool outColor = false;        ///< Whether `out` is a terminal that takes colour.
+
+        /// What to suggest when a confirmation is needed but input is not a
+        /// terminal. The CLI offers --yes; interactive mode has no such flag.
+        std::string noTerminalHint = "Re-run with --yes to skip the prompt.";
     };
 
     /// `--history`: print the history as a numbered table. Returns an exit code.
@@ -145,6 +149,25 @@ namespace HistoryCommands
      * the confirmation. Returns 0 only if something was deleted.
      */
     int clear(Store &store, const ClearRequest &request, Io &io);
+
+    enum class InteractiveParse
+    {
+        NotAClearCommand, ///< Some other interactive command; leave it alone.
+        Ok,               ///< `out` holds the request.
+        Error,            ///< A clear command used wrongly; `error` says how.
+    };
+
+    /**
+     * @brief Recognise interactive mode's deletion commands.
+     *
+     *     c | clear                  everything
+     *     c SELECTION                numbers, as for --clear ("c 1,3,5-7")
+     *     cm TEXT | clear-matching   entries containing TEXT
+     *
+     * Interactive deletions always ask first; there is no --yes here.
+     */
+    InteractiveParse parseInteractiveClear(const std::string &line, ClearRequest &out,
+                                           std::string &error);
 
     /// The message for a daemon that is running but did not answer.
     void reportUnreachable(long pid, Io &io);

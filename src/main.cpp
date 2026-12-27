@@ -111,6 +111,17 @@ void printHistory(const ClipboardManager &mgr)
 }
 
 /**
+ * @brief The real terminal, for the history commands.
+ */
+HistoryCommands::Io terminalIo()
+{
+    return HistoryCommands::Io{std::cin, std::cout, std::cerr,
+                               ISATTY(0) != 0,  // can a confirmation be asked?
+                               ISATTY(2) != 0,  // colour for stderr
+                               ISATTY(1) != 0}; // colour for stdout
+}
+
+/**
  * @brief Print the entries matching a search, numbered by their position in
  *        the full history.
  *
@@ -174,11 +185,14 @@ void printPlatformInfo()
     std::cout << "║      Clipboard Manager v0.1      ║\n";
     std::cout << "╚══════════════════════════════════╝\n\n";
     std::cout << "Commands (type and press Enter):\n";
-    std::cout << "  h  – show history\n";
-    std::cout << "  c  – clear history\n";
-    std::cout << "  s  – search history\n";
-    std::cout << "  p  – paste from history\n";
-    std::cout << "  q  – quit\n\n";
+    std::cout << "  h          – show history\n";
+    std::cout << "  s          – search history\n";
+    std::cout << "  p N        – paste entry N\n";
+    std::cout << "  c N        – delete entries: 3, 2-5, or 1,3,5-7\n";
+    std::cout << "  c          – delete everything\n";
+    std::cout << "  cm TEXT    – delete entries containing TEXT\n";
+    std::cout << "  q          – quit\n";
+    std::cout << "Deletions show what will go and ask first.\n\n";
 }
 
 // ─── Entry point ──────────────────────────────────────────────────────────────
@@ -223,6 +237,13 @@ void run()
     // std::getline blocks until the user presses Enter, then writes the
     // typed line (without the newline) into `line`. It returns false when
     // stdin is closed (e.g., the user presses Ctrl+D on Unix).
+    // Deletions act on this process's own manager and save straight away,
+    // exactly as --clear does against the daemon.
+    HistoryCommands::ManagerStore store(manager, getHistoryFilePath());
+    HistoryCommands::Io io = terminalIo();
+    io.noTerminalHint = "Interactive deletions always ask; run interactive mode from a terminal.";
+    std::string clearError;
+
     std::string line;
     std::cout << "> " << std::flush;
 
@@ -237,10 +258,19 @@ void run()
         {
             printHistory(manager);
         }
-        else if (line == "c" || line == "clear")
+        else if (HistoryCommands::ClearRequest request;
+                 HistoryCommands::parseInteractiveClear(line, request, clearError) !=
+                 HistoryCommands::InteractiveParse::NotAClearCommand)
         {
-            manager.clearHistory();
-            std::cout << "History cleared.\n";
+            if (!clearError.empty())
+            {
+                std::cout << clearError << "\n";
+                clearError.clear();
+            }
+            else
+            {
+                HistoryCommands::clear(store, request, io);
+            }
         }
         else if (line == "s" || line == "search")
         {
@@ -262,7 +292,7 @@ void run()
         }
         else if (!line.empty())
         {
-            std::cout << "Unknown command. Use h, c, or q.\n";
+            std::cout << "Unknown command. Use h, s, p N, c [N], cm TEXT, or q.\n";
         }
         std::cout << "> " << std::flush;
     }
@@ -397,17 +427,6 @@ void warnIfHotkeyConfigUnusable()
                  "         Run 'clipboard-manager --check-config' for details.\n";
 }
 #endif
-
-/**
- * @brief The real terminal, for the history commands.
- */
-HistoryCommands::Io terminalIo()
-{
-    return HistoryCommands::Io{std::cin, std::cout, std::cerr,
-                               ISATTY(0) != 0,  // can a confirmation be asked?
-                               ISATTY(2) != 0,  // colour for stderr
-                               ISATTY(1) != 0}; // colour for stdout
-}
 
 /**
  * @brief Find where the history lives right now, saying so when it is not

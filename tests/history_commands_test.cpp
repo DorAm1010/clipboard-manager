@@ -364,6 +364,45 @@ int main()
               "the deletion preview contains no escape sequences from entry text");
     }
 
+    // ── Interactive mode's c / cm ────────────────────────────────────────
+    {
+        using P = HistoryCommands::InteractiveParse;
+        HistoryCommands::ClearRequest r;
+        std::string error;
+        auto parse = [&](const std::string &line)
+        {
+            error.clear();
+            return HistoryCommands::parseInteractiveClear(line, r, error);
+        };
+
+        check(parse("c") == P::Ok && r.target == Target::All, "c alone clears everything");
+        check(parse("clear") == P::Ok && r.target == Target::All, "clear alone clears everything");
+        check(parse("  c  ") == P::Ok && r.target == Target::All, "surrounding spaces are ignored");
+        check(parse("c 3") == P::Ok && r.target == Target::Numbers && r.argument == "3", "c N");
+        check(parse("c 1,3,5-7") == P::Ok && r.argument == "1,3,5-7", "c with a list");
+        check(parse("clear 2-4") == P::Ok && r.argument == "2-4", "clear with a range");
+        check(parse("c abc") == P::Ok && r.target == Target::Numbers,
+              "a bad selection is passed on, to be reported by clear()");
+        check(parse("cm hunter") == P::Ok && r.target == Target::Matching && r.argument == "hunter", "cm TEXT");
+        check(parse("cm two words") == P::Ok && r.argument == "two words", "cm keeps spaces inside the text");
+        check(parse("clear-matching x") == P::Ok && r.target == Target::Matching, "clear-matching TEXT");
+        check(parse("cm") == P::Error && !error.empty(), "cm without text explains itself");
+        check(!r.assumeYes, "interactive deletions always ask");
+        for (const std::string other : {"h", "s", "p 3", "q", "c1", "cmx", "", "history"})
+        {
+            check(parse(other) == P::NotAClearCommand, "\"" + other + "\" is not a clear command");
+        }
+    }
+    {
+        // Interactive mode has no --yes, so its hint must not suggest one.
+        Run run;
+        run.io.inputIsTerminal = false;
+        run.io.noTerminalHint = "Interactive deletions always ask.";
+        run.clear(Target::All, "", false);
+        check(contains(run.err.str(), "Interactive deletions always ask.") && !contains(run.err.str(), "--yes"),
+              "the no-terminal hint is the caller's");
+    }
+
     // ── The daemon's side of the protocol ────────────────────────────────
     {
         ClipboardManager manager(50, 500);

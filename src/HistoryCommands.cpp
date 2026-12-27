@@ -190,7 +190,7 @@ namespace HistoryCommands
             if (!io.inputIsTerminal)
             {
                 fail(io, "Not deleting without confirmation: input is not a terminal.");
-                detail(io, "Re-run with --yes to skip the prompt.");
+                detail(io, io.noTerminalHint);
                 return false;
             }
 
@@ -209,6 +209,37 @@ namespace HistoryCommands
             io.out << kNothingDeleted << "\n";
             return false;
         }
+    }
+
+    InteractiveParse parseInteractiveClear(const std::string &line, ClearRequest &out,
+                                           std::string &error)
+    {
+        const std::string trimmed = trim(line);
+        const std::size_t space = trimmed.find_first_of(" \t");
+        const std::string word = trimmed.substr(0, space);
+        const std::string rest = space == std::string::npos ? "" : trim(trimmed.substr(space));
+
+        out = ClearRequest{};
+        out.assumeYes = false;
+
+        if (word == "c" || word == "clear")
+        {
+            out.target = rest.empty() ? Target::All : Target::Numbers;
+            out.argument = rest;
+            return InteractiveParse::Ok;
+        }
+        if (word == "cm" || word == "clear-matching")
+        {
+            if (rest.empty())
+            {
+                error = "cm needs the text to search for, e.g.  cm password";
+                return InteractiveParse::Error;
+            }
+            out.target = Target::Matching;
+            out.argument = rest;
+            return InteractiveParse::Ok;
+        }
+        return InteractiveParse::NotAClearCommand;
     }
 
     void reportUnreachable(long pid, Io &io)

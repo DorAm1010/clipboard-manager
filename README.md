@@ -73,8 +73,20 @@ clipboard-manager             # interactive terminal mode (no daemon needed)
 clipboard-manager --check-config   # show the config path and active hotkey
 ```
 
-Interactive mode accepts single-letter commands: `h` show history, `c` clear it,
-`s` search, `p <n>` paste entry *n*, `q` quit.
+Interactive mode accepts these commands:
+
+| Command | Does |
+|---------|------|
+| `h` | show the numbered history |
+| `s` | search (results keep their history numbers) |
+| `p N` | paste entry *N* |
+| `c N` | delete entries — `c 3`, `c 2-5`, `c 1,3,5-7` |
+| `c` | delete everything |
+| `cm TEXT` | delete every entry containing *TEXT* |
+| `q` | quit |
+
+Deletions follow the same rules as `--clear` below: a preview, a `[y/N]`
+question, all or nothing, and saved to disk immediately.
 
 Once the daemon is running, press the hotkey anywhere on your system to open
 the popup. The default spec is `cmd+shift+v`, and `cmd` means the Command key
