@@ -84,14 +84,51 @@ namespace CliTable
 
     std::string truncate(const std::string &s, std::size_t maxLen)
     {
+        // Clipboard text is untrusted: any application can put anything on
+        // the clipboard. Printed raw, control characters would be executed by
+        // the terminal — ESC sequences can move the cursor and overwrite
+        // lines (redrawing a deletion preview so it no longer shows what is
+        // being confirmed), retitle the window, or on some terminals write
+        // the clipboard (OSC 52). Every control character is therefore shown
+        // as a visible stand-in instead of being sent to the terminal.
         std::string oneLine;
         oneLine.reserve(s.size());
-        for (char c : s)
+        for (std::size_t i = 0; i < s.size(); ++i)
         {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
             if (c == '\n' || c == '\r')
+            {
                 oneLine += "⏎";
+            }
+            else if (c == '\t')
+            {
+                oneLine += ' ';
+            }
+            else if (c < 0x20)
+            {
+                // U+2400 block: "Control Pictures", e.g. ESC becomes ␛.
+                const unsigned codepoint = 0x2400u + c;
+                oneLine += static_cast<char>(0xE0 | (codepoint >> 12));
+                oneLine += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+                oneLine += static_cast<char>(0x80 | (codepoint & 0x3F));
+            }
+            else if (c == 0x7F)
+            {
+                oneLine += "␡";
+            }
+            else if (c == 0xC2 && i + 1 < s.size() &&
+                     static_cast<unsigned char>(s[i + 1]) >= 0x80 &&
+                     static_cast<unsigned char>(s[i + 1]) <= 0x9F)
+            {
+                // U+0080..U+009F (C1 controls, encoded C2 80..C2 9F). Some
+                // terminals honour these too, e.g. U+009B as a one-byte CSI.
+                oneLine += "\xEF\xBF\xBD"; // U+FFFD
+                ++i;
+            }
             else
-                oneLine += c;
+            {
+                oneLine += static_cast<char>(c);
+            }
         }
 
         if (static_cast<std::size_t>(displayWidth(oneLine)) <= maxLen)

@@ -9,6 +9,7 @@
 // request handler (IpcProtocol::handle) is called directly with the same
 // request lines the CLI sends.
 
+#include "CliTable.h"
 #include "HistoryCommands.h"
 #include "IpcProtocol.h"
 
@@ -315,6 +316,29 @@ int main()
         Run run({});
         HistoryCommands::list(run.store, run.io);
         check(contains(run.out.str(), "(history is empty)"), "an empty listing says so");
+    }
+
+    // ── Untrusted clipboard text cannot drive the terminal ───────────────
+    {
+        const std::string hostile = "a\x1b[2K\x1b]52;c;ZXZpbA==\x07" "b\x7f\xc2\x9b" "31mc\td";
+        // (Split literals: a hex escape is greedy, so "\x07b" would be one byte.)
+        const std::string shown = CliTable::truncate(hostile, 200);
+        check(shown.find('\x1b') == std::string::npos, "ESC is never printed");
+        check(shown.find('\x07') == std::string::npos, "BEL is never printed");
+        check(shown.find('\x7f') == std::string::npos, "DEL is never printed");
+        check(shown.find("\xc2\x9b") == std::string::npos, "a C1 control (single-byte CSI) is never printed");
+        check(contains(shown, "␛") && contains(shown, "␇") && contains(shown, "␡"),
+              "control characters stay visible as stand-ins");
+        check(contains(shown, "c d"), "a tab becomes a space");
+        check(CliTable::truncate("café ⏎ naïve", 200) == "café ⏎ naïve", "ordinary UTF-8 is untouched");
+        check(CliTable::truncate("line1\nline2", 200) == "line1⏎line2", "line breaks still become ⏎");
+
+        // The deletion preview is where this matters most: an entry must not
+        // be able to redraw the preview the user is confirming.
+        Run run({"\x1b[1A\x1b[2Kinnocent", "other"});
+        run.clear(Target::Numbers, "1");
+        check(run.out.str().find('\x1b') == std::string::npos,
+              "the deletion preview contains no escape sequences from entry text");
     }
 
     // ── The daemon's side of the protocol ────────────────────────────────

@@ -66,6 +66,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -84,24 +85,48 @@
 
 namespace
 {
-    // See the Unix counterpart in service_unix.cpp: the accept loop serves one
-    // connection at a time, so a silent client must not be able to stall it.
+    // See the Unix counterpart in service_unix.cpp. One overall deadline for
+    // the request bounds how long any client can hold the single-threaded
+    // accept loop. That matters more here than on Unix: the loopback port is
+    // reachable by any local process, and the token can only be checked once
+    // the request line has arrived.
+    constexpr std::chrono::milliseconds kRequestDeadline{2000};
+
+    // A send timeout (a client that never reads a large reply must not block
+    // the daemon) and a receive timeout (bounds the CLI's wait for a reply).
     void configureConnection(SOCKET fd)
     {
         const DWORD timeoutMs = 2000;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
                    reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
+                   reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
     }
 
-    // Reads up to the first newline. Returns false on timeout, disconnect, or
-    // a request over IpcProtocol::kMaxRequestBytes.
+    // Reads up to the first newline. Returns false if the line is not
+    // complete within kRequestDeadline, on disconnect, or once it exceeds
+    // IpcProtocol::kMaxRequestBytes.
     bool readRequestLine(SOCKET fd, std::string &out)
     {
         configureConnection(fd);
+        const auto deadline = std::chrono::steady_clock::now() + kRequestDeadline;
         out.clear();
         char buffer[512];
         while (out.size() <= IpcProtocol::kMaxRequestBytes)
         {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (remaining.count() <= 0)
+            {
+                return false;
+            }
+            WSAPOLLFD pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            if (WSAPoll(&pfd, 1, static_cast<INT>(remaining.count())) <= 0)
+            {
+                return false;
+            }
             const int n = recv(fd, buffer, static_cast<int>(sizeof(buffer)), 0);
             if (n <= 0)
             {

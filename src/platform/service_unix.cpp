@@ -18,6 +18,7 @@
 #include <sys/un.h>
 #include <sys/time.h> // timeval for SO_RCVTIMEO
 #include <poll.h>
+#include <chrono>
 #include <filesystem>
 #include <cstring>  // strlen, strerror
 #include <cstdio>   // std::perror, std::remove
@@ -41,37 +42,60 @@ namespace fs = std::filesystem;
 
 namespace
 {
+    // The whole request must arrive within this long. The accept loop
+    // serves one connection at a time, so this is what bounds how long any
+    // single client can hold it — a per-read timeout alone would not: a
+    // client trickling one byte just inside each timeout could keep the loop
+    // busy for hours.
+    constexpr std::chrono::milliseconds kRequestDeadline{2000};
+
     // Applied to both ends of every IPC connection.
     //
-    // A receive timeout, because the accept loop serves one connection at a
-    // time: a client that connects and never sends would otherwise stall
-    // every later request and the daemon's own shutdown.
+    // A send timeout, so a client that asks for a large reply and never reads
+    // it cannot block the daemon in send() once the socket buffer fills. A
+    // receive timeout, which bounds the CLI's wait for the daemon's reply.
     //
     // SO_NOSIGPIPE where the platform has it (macOS), because there
     // MSG_NOSIGNAL does not exist and falls back to 0 above. Without it, a
-    // client that disconnects before reading the whole reply makes the
-    // daemon's send() raise SIGPIPE, whose default action terminates the
-    // process. Linux gets the same protection from MSG_NOSIGNAL.
+    // send() to a peer that has gone raises SIGPIPE, whose default action
+    // terminates the process. Linux gets the same protection from
+    // MSG_NOSIGNAL.
     void configureConnection(int fd)
     {
         timeval timeout{};
         timeout.tv_sec = 2;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 #ifdef SO_NOSIGPIPE
         int on = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 #endif
     }
 
-    // Reads up to the first newline. Returns false on timeout, disconnect, or
-    // a request over IpcProtocol::kMaxRequestBytes.
+    // Reads up to the first newline. Returns false if the line is not
+    // complete within kRequestDeadline, on disconnect, or once it exceeds
+    // IpcProtocol::kMaxRequestBytes.
     bool readRequestLine(int fd, std::string &out)
     {
         configureConnection(fd);
+        const auto deadline = std::chrono::steady_clock::now() + kRequestDeadline;
         out.clear();
         char buffer[512];
         while (out.size() <= IpcProtocol::kMaxRequestBytes)
         {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (remaining.count() <= 0)
+            {
+                return false;
+            }
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            if (poll(&pfd, 1, static_cast<int>(remaining.count())) <= 0)
+            {
+                return false;
+            }
             const ssize_t n = read(fd, buffer, sizeof(buffer));
             if (n <= 0)
             {

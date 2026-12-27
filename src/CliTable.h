@@ -23,9 +23,11 @@ namespace CliTable
     /**
      * @brief Collapse a string to one line and shorten it for display.
      *
-     * Line breaks become a "⏎" marker. The result is cut to at most @p maxLen
-     * display columns (UTF-8 aware: a character is never split), with "..."
-     * appended when shortened.
+     * Line breaks become a "⏎" marker, tabs become spaces, and every other
+     * control character (C0, DEL, C1) becomes a visible stand-in such as "␛",
+     * so untrusted clipboard text can never drive the terminal. The result is
+     * cut to at most @p maxLen display columns (UTF-8 aware: a character is
+     * never split), with "..." appended when shortened.
      */
     std::string truncate(const std::string &s, std::size_t maxLen = 72);
 
