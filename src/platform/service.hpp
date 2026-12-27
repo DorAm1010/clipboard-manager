@@ -54,8 +54,21 @@ namespace Service
     /// it must NOT try to daemonize a second time.
     bool isReExecutedDaemon();
     int stop();
-    void createHistoryRequestSocket(ClipboardManager &manager);
-    void requestHistory();
+    /**
+     * @brief Serve IPC requests from the CLI until the manager stops.
+     *
+     * One request per connection; see IpcProtocol for what is understood.
+     * Runs on its own thread inside the daemon.
+     */
+    void runRequestServer(ClipboardManager &manager);
+    /**
+     * @brief Send one request line to the running daemon and collect its reply.
+     *
+     * See IpcProtocol for the requests. Returns false, printing nothing, if the
+     * daemon cannot be reached or the reply is cut short — the caller decides
+     * what that means and what to tell the user.
+     */
+    bool sendRequest(const std::string &request, std::string &reply);
 
     /**
      * @brief Check whether a clipboard-manager daemon is already running.

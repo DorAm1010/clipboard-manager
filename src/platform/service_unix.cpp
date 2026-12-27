@@ -1,6 +1,8 @@
 #if !defined(_WIN32)
 
 #include "service.hpp"
+#include "IpcProtocol.h"
+#include "platform/paths.h"
 #include "ClipboardManager.h"
 
 #include <unistd.h>
@@ -14,6 +16,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/time.h> // timeval for SO_RCVTIMEO
 #include <poll.h>
 #include <filesystem>
 #include <cstring>  // strlen, strerror
@@ -35,6 +38,72 @@
 #endif
 
 namespace fs = std::filesystem;
+
+namespace
+{
+    // Applied to both ends of every IPC connection.
+    //
+    // A receive timeout, because the accept loop serves one connection at a
+    // time: a client that connects and never sends would otherwise stall
+    // every later request and the daemon's own shutdown.
+    //
+    // SO_NOSIGPIPE where the platform has it (macOS), because there
+    // MSG_NOSIGNAL does not exist and falls back to 0 above. Without it, a
+    // client that disconnects before reading the whole reply makes the
+    // daemon's send() raise SIGPIPE, whose default action terminates the
+    // process. Linux gets the same protection from MSG_NOSIGNAL.
+    void configureConnection(int fd)
+    {
+        timeval timeout{};
+        timeout.tv_sec = 2;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#ifdef SO_NOSIGPIPE
+        int on = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+    }
+
+    // Reads up to the first newline. Returns false on timeout, disconnect, or
+    // a request over IpcProtocol::kMaxRequestBytes.
+    bool readRequestLine(int fd, std::string &out)
+    {
+        configureConnection(fd);
+        out.clear();
+        char buffer[512];
+        while (out.size() <= IpcProtocol::kMaxRequestBytes)
+        {
+            const ssize_t n = read(fd, buffer, sizeof(buffer));
+            if (n <= 0)
+            {
+                return false;
+            }
+            out.append(buffer, static_cast<std::size_t>(n));
+            const std::size_t newline = out.find('\n');
+            if (newline != std::string::npos)
+            {
+                out.resize(newline);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // send() may write less than asked on a stream socket.
+    bool sendAll(int fd, const std::string &data)
+    {
+        std::size_t sent = 0;
+        while (sent < data.size())
+        {
+            const ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+            if (n <= 0)
+            {
+                return false;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+}
 
 long Service::isAlreadyRunning()
 {
@@ -231,7 +300,7 @@ int Service::stop()
     }
 }
 
-void Service::createHistoryRequestSocket(ClipboardManager &manager)
+void Service::runRequestServer(ClipboardManager &manager)
 {
     // 1. Clean up any stale socket files from a previous crashed run.
     // In production, failing to do this causes the bind() call to fail.
@@ -318,29 +387,12 @@ void Service::createHistoryRequestSocket(ClipboardManager &manager)
             continue;
         }
 
-        // Handle client connection (read/write data)
-        char buffer[128];
-        ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer) - 1);
-        if (bytes_read <= 0)
+        std::string request;
+        if (readRequestLine(client_fd, request))
         {
-            close(client_fd);
-            continue;
-        }
-        // Trim trailing whitespace/newlines so the request matches whether the
-        // client sent "history", "history\n", or "history\r\n". (A request split
-        // across multiple reads is not handled here — fine for this 8-byte
-        // command on a local stream socket.)
-        std::string_view received_data(buffer, bytes_read);
-        while (!received_data.empty() &&
-               (received_data.back() == '\n' || received_data.back() == '\r' ||
-                received_data.back() == ' ' || received_data.back() == '\t'))
-        {
-            received_data.remove_suffix(1);
-        }
-        if (received_data == "history")
-        {
-            std::string serialized_history = manager.serializeHistory();
-            send(client_fd, serialized_history.data(), serialized_history.length(), MSG_NOSIGNAL);
+            const std::string reply =
+                IpcProtocol::handle(manager, request, getHistoryFilePath());
+            sendAll(client_fd, reply);
         }
 
         close(client_fd); // RAII wraps this in full systems
@@ -351,13 +403,12 @@ void Service::createHistoryRequestSocket(ClipboardManager &manager)
     fs::remove(Service::socketPath());
 }
 
-void Service::requestHistory()
+bool Service::sendRequest(const std::string &request, std::string &reply)
 {
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock == -1)
     {
-        std::perror("Failed to create socket");
-        return;
+        return false;
     }
 
     sockaddr_un addr{};
@@ -366,23 +417,29 @@ void Service::requestHistory()
 
     if (connect(sock, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == -1)
     {
-        std::perror("Failed to connect to daemon socket");
         close(sock);
-        return;
+        return false;
     }
 
-    const char *request = "history\n";
-    send(sock, request, strlen(request), MSG_NOSIGNAL);
-
-    char buffer[1024];
-    ssize_t bytes_received;
-    while ((bytes_received = recv(sock, buffer, sizeof(buffer) - 1, 0)) > 0)
+    configureConnection(sock);
+    if (!sendAll(sock, request + "\n"))
     {
-        buffer[bytes_received] = '\0';
-        std::cout << buffer;
+        close(sock);
+        return false;
+    }
+
+    reply.clear();
+    char buffer[4096];
+    ssize_t bytes_received;
+    while ((bytes_received = recv(sock, buffer, sizeof(buffer), 0)) > 0)
+    {
+        reply.append(buffer, static_cast<std::size_t>(bytes_received));
     }
 
     close(sock);
+    // A timeout or reset mid-reply leaves a truncated answer; report failure
+    // rather than act on half a snapshot.
+    return bytes_received == 0;
 }
 
 #endif // !defined(_WIN32)

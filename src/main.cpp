@@ -1,4 +1,7 @@
 #include "ClipboardManager.h"
+#include "CliTable.h"
+#include "HistoryCommands.h"
+#include "HistorySelection.h"
 #include "platform/paths.h"
 #include "ansi.h"
 #include "platform/service.hpp"
@@ -19,6 +22,7 @@
 #include <atomic>
 #include <algorithm>
 #include <string>
+#include <memory>
 
 // For closing stdin from the signal handler (see handleSignal).
 #ifdef _WIN32
@@ -85,188 +89,6 @@ void handleSignal(int /*signum*/)
 #endif
 }
 
-// ─── Helper functions ─────────────────────────────────────────────────────────
-
-/**
- * @brief Format a system_clock time_point as a local-time "HH:MM:SS" string.
- *
- * Steps:
- *   1. Convert the time_point to a time_t (seconds since Unix epoch).
- *   2. Explode it into a struct tm (year, month, day, hour, …) in local time.
- *   3. Format it with std::put_time using the "%H:%M:%S" format specifier.
- *
- * localtime_r (POSIX) and localtime_s (Windows) are thread-safe variants of
- * the standard localtime(). We pick the right one at compile time with #ifdef.
- *
- * @param tp  The time_point to format.
- * @return    A string such as "14:03:57".
- */
-std::string formatTime(const std::chrono::system_clock::time_point &tp)
-{
-    std::time_t t = std::chrono::system_clock::to_time_t(tp);
-    std::tm tm{};
-
-#ifdef _WIN32
-    localtime_s(&tm, &t); // Windows thread-safe variant (parameters reversed)
-#else
-    localtime_r(&t, &tm); // POSIX thread-safe variant
-#endif
-
-    std::ostringstream oss;
-    oss << std::put_time(&tm, "%H:%M:%S");
-    return oss.str();
-}
-
-namespace
-{
-    // Number of UTF-8 code points in a string ≈ its display width in columns.
-    // We count every byte that is NOT a UTF-8 continuation byte (0b10xxxxxx).
-    // Caveat: true double-width glyphs (CJK, emoji) are counted as width 1, so
-    // those would still misalign — handling them needs a wcwidth-style table.
-    // For ASCII plus single-width symbols (⏎, ─, accents) this is exact.
-    int displayWidth(const std::string &s)
-    {
-        int w = 0;
-        for (unsigned char c : s)
-            if ((c & 0xC0) != 0x80) // not a continuation byte → start of a code point
-                ++w;
-        return w;
-    }
-
-    // Length in bytes of the UTF-8 code point starting at byte `c`.
-    size_t utf8CharLen(unsigned char c)
-    {
-        if ((c & 0x80) == 0x00)
-            return 1; // 0xxxxxxx
-        if ((c & 0xE0) == 0xC0)
-            return 2; // 110xxxxx
-        if ((c & 0xF0) == 0xE0)
-            return 3; // 1110xxxx
-        if ((c & 0xF8) == 0xF0)
-            return 4; // 11110xxx
-        return 1;     // invalid byte: treat as 1 so we always make progress
-    }
-}
-
-/**
- * @brief Collapse a string to a single line and shorten it for terminal display.
- *
- * Embedded newlines / carriage returns become a "⏎" marker so a multi-line entry
- * renders on one line. The result is then truncated to at most maxLen display
- * columns (UTF-8 aware — it never slices a character in half), appending "..."
- * if it was cut.
- *
- * @param s       The string to collapse and truncate.
- * @param maxLen  Maximum display width including the "..." suffix.
- * @return        A single-line copy, truncated with "..." if it exceeded maxLen.
- */
-std::string truncate(const std::string &s, size_t maxLen = 72)
-{
-    // First flatten any line breaks to a visible marker.
-    std::string oneLine;
-    oneLine.reserve(s.size());
-    for (char c : s)
-    {
-        if (c == '\n' || c == '\r')
-            oneLine += "⏎"; // ⏎ (return symbol)
-        else
-            oneLine += c;
-    }
-
-    if (static_cast<size_t>(displayWidth(oneLine)) <= maxLen)
-        return oneLine;
-
-    // Walk whole code points until we've kept (maxLen - 3) columns, then add "...".
-    const size_t targetCols = maxLen - 3;
-    size_t cols = 0;
-    size_t i = 0;
-    while (i < oneLine.size() && cols < targetCols)
-    {
-        i += utf8CharLen(static_cast<unsigned char>(oneLine[i]));
-        ++cols;
-    }
-    return oneLine.substr(0, i) + "...";
-}
-
-// ─── Table rendering helpers ───────────────────────────────────────────────────
-//
-// These build a box-drawn table using only the standard library — no
-// third-party dependency. Padding is measured in UTF-8 code points (see
-// displayWidth), so accented characters and the ⏎ marker align correctly;
-// true double-width glyphs (CJK, emoji) are still counted as width 1 and can
-// misalign.
-
-namespace
-{
-    // Pad a string on the right with spaces to a given display width (UTF-8 aware).
-    std::string padRight(const std::string &s, int width)
-    {
-        int len = displayWidth(s);
-        return len >= width ? s : s + std::string(width - len, ' ');
-    }
-
-    // Pad a string on the left with spaces (used for right-aligned numbers).
-    std::string padLeft(const std::string &s, int width)
-    {
-        int len = displayWidth(s);
-        return len >= width ? s : std::string(width - len, ' ') + s;
-    }
-
-    // Build a horizontal rule like "├────┼──────┼────┤". Each column reserves
-    // width+2 dashes to account for the single space of padding on each side.
-    std::string hrule(const char *left, const char *mid, const char *right,
-                      int w1, int w2, int w3)
-    {
-        auto seg = [](int w)
-        {
-            std::string s;
-            for (int i = 0; i < w + 2; ++i)
-                s += "─";
-            return s;
-        };
-        return std::string(left) + seg(w1) + mid + seg(w2) + mid + seg(w3) + right;
-    }
-}
-
-/**
- * @brief Render a list of entries as a box-drawn table: #, Time, Content.
- *
- * @param heading  A short title printed above the table.
- * @param entries  The entries to display (already a stable snapshot).
- */
-void printTable(const std::string &heading, const std::vector<ClipboardEntry> &entries)
-{
-    // Column content widths (the visible cell width, excluding the 1-space pad
-    // on each side that the borders account for).
-    const int idxW = std::max<int>(1, static_cast<int>(std::to_string(entries.size()).size()));
-    const int timeW = 8; // "HH:MM:SS"
-    const int contentW = 50;
-
-    std::cout << "\n"
-              << heading << "\n";
-    std::cout << hrule("┌", "┬", "┐", idxW, timeW, contentW) << "\n";
-    std::cout << "│ " << padRight("#", idxW)
-              << " │ " << padRight("Time", timeW)
-              << " │ " << padRight("Content", contentW) << " │\n";
-    std::cout << hrule("├", "┼", "┤", idxW, timeW, contentW) << "\n";
-
-    for (size_t i = 0; i < entries.size(); ++i)
-    {
-        const std::string idx = std::to_string(i + 1);
-        const std::string tm = formatTime(entries[i].timestamp);
-        const std::string content = truncate(entries[i].content, contentW);
-
-        // Color is applied around the already-padded content so the (invisible)
-        // escape codes don't throw off the column alignment.
-        std::cout << "│ " << padLeft(idx, idxW)
-                  << " │ " << padRight(tm, timeW)
-                  << " │ " << ansi::entryColor(i) << padRight(content, contentW) << ansi::reset()
-                  << " │\n";
-    }
-
-    std::cout << hrule("└", "┴", "┘", idxW, timeW, contentW) << "\n\n";
-}
-
 /**
  * @brief Print the full clipboard history as a table.
  *
@@ -283,17 +105,36 @@ void printHistory(const ClipboardManager &mgr)
     }
     // history() returns a deque; copy into a vector for the table renderer.
     std::vector<ClipboardEntry> rows(entries.begin(), entries.end());
-    printTable("Clipboard History (" + std::to_string(rows.size()) + " entries)", rows);
+    CliTable::print(std::cout, "Clipboard History (" + std::to_string(rows.size()) + " entries)", rows);
 }
 
-void printSearchResults(const std::vector<ClipboardEntry> &results, const std::string &keyword)
+/**
+ * @brief Print the entries matching a search, numbered by their position in
+ *        the full history.
+ *
+ * The numbers are what `p` and `c` act on, so they must be history positions,
+ * not 1..N within the results — otherwise `c 2` after a search would delete
+ * whatever happens to be second in the full history.
+ */
+void printSearchResults(const ClipboardManager &mgr, const std::string &keyword)
 {
-    if (results.empty())
+    const HistorySnapshot snap = mgr.snapshot();
+    const std::vector<std::size_t> matches = HistorySelection::matching(snap.entries, keyword);
+    if (matches.empty())
     {
         std::cout << "No entries found containing \"" << keyword << "\".\n";
         return;
     }
-    printTable("Search Results for \"" + keyword + "\" (" + std::to_string(results.size()) + " entries)", results);
+    std::vector<ClipboardEntry> rows;
+    std::vector<std::size_t> numbers;
+    for (std::size_t i : matches)
+    {
+        rows.push_back(snap.entries[i]);
+        numbers.push_back(i + 1);
+    }
+    CliTable::print(std::cout,
+                    "Search Results for \"" + keyword + "\" (" + std::to_string(rows.size()) + " entries)",
+                    rows, numbers);
 }
 
 void pasteEntry(ClipboardManager &mgr, const std::string &numberStr)
@@ -366,7 +207,7 @@ void run()
     }
     manager.onNewEntry([newEntryMessage](const ClipboardEntry &entry)
                        { std::cout << newEntryMessage
-                                   << truncate(entry.content, 60)
+                                   << CliTable::truncate(entry.content, 60)
                                    << "\n> " << std::flush; });
 
     // Spin up a background thread that runs the blocking poll loop.
@@ -404,8 +245,7 @@ void run()
             std::cout << "Enter search keyword: ";
             std::string keyword;
             std::getline(std::cin, keyword);
-            auto results = manager.search(keyword);
-            printSearchResults(results, keyword);
+            printSearchResults(manager, keyword);
         }
         else if (line.substr(0, 2) == "p " || line.substr(0, 6) == "paste ")
         {
@@ -457,7 +297,7 @@ void runAsDaemon()
     std::thread monitorThread([&manager]()
                               { manager.start(); });
     std::thread socketThread([&manager]()
-                             { Service::createHistoryRequestSocket(manager); });
+                             { Service::runRequestServer(manager); });
 
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     // Register the global hotkey and block THIS (main) thread pumping its
@@ -557,6 +397,41 @@ void warnIfHotkeyConfigUnusable()
 #endif
 
 /**
+ * @brief The real terminal, for the history commands.
+ */
+HistoryCommands::Io terminalIo()
+{
+    return HistoryCommands::Io{std::cin, std::cout, std::cerr,
+                               ISATTY(0) != 0,  // can a confirmation be asked?
+                               ISATTY(2) != 0}; // messages go to stderr
+}
+
+/**
+ * @brief Find where the history lives right now, saying so when it is not
+ *        the running daemon.
+ *
+ * @return The store, or null after explaining why, when a daemon is running
+ *         but not answering — acting on the saved file then would be undone
+ *         when that daemon next saves.
+ */
+std::unique_ptr<HistoryCommands::Store> openHistoryStore(HistoryCommands::Io &io)
+{
+    HistoryCommands::OpenedStore opened = HistoryCommands::openStore();
+    switch (opened.kind)
+    {
+    case HistoryCommands::StoreKind::Unreachable:
+        HistoryCommands::reportUnreachable(opened.daemonPid, io);
+        return nullptr;
+    case HistoryCommands::StoreKind::File:
+        io.err << "(The daemon is not running; using the saved history file.)\n";
+        break;
+    case HistoryCommands::StoreKind::Daemon:
+        break;
+    }
+    return std::move(opened.store);
+}
+
+/**
  * @brief Program entry point.
  *
  * Orchestrates three cooperating components:
@@ -637,8 +512,9 @@ int main(int argc, char *argv[])
     // After CLI11_PARSE:
     if (history_mode)
     {
-        Service::requestHistory();
-        return 0;
+        HistoryCommands::Io io = terminalIo();
+        auto store = openHistoryStore(io);
+        return store ? HistoryCommands::list(*store, io) : 1;
     }
     if (daemon_mode)
     {

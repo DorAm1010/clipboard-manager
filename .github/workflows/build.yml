@@ -121,15 +121,19 @@ jobs:
                       # Prove the re-executed process is actually functional,
                       # not merely alive, by round-tripping a request over IPC.
                       #
-                      # --history reports a connection failure on stdout but
-                      # still exits 0, so its exit status proves nothing — the
-                      # output has to be inspected. Retry while the socket is
-                      # still being set up (the daemon binds it on a background
-                      # thread, so it is not ready the instant the PID file
-                      # appears).
+                      # With a live PID file, --history either gets an answer
+                      # from the daemon (exit 0) or reports that the daemon is
+                      # running but not answering (exit 1). It never falls
+                      # back to the saved file while a daemon is alive, but the
+                      # fallback note is checked for too, so a regression there
+                      # cannot pass for a successful round trip. Retry while
+                      # the socket is still being set up (the daemon binds it
+                      # on a background thread, so it is not ready the instant
+                      # the PID file appears).
                       ipc_ok=0
                       for _ in $(seq 1 20); do
-                          if ! ./build/clipboard-manager --history 2>&1 | grep -q "Failed to connect"; then
+                          if ./build/clipboard-manager --history >/dev/null 2>ipc_err.txt &&
+                             ! grep -q "not running" ipc_err.txt; then
                               ipc_ok=1
                               break
                           fi

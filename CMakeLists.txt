@@ -28,6 +28,9 @@ set(CORE_SOURCES
     src/ImageData.cpp
     src/PopupModel.cpp
     src/HistorySelection.cpp
+    src/IpcProtocol.cpp
+    src/CliTable.cpp
+    src/HistoryCommands.cpp
     src/platform/hotkey_spec.cpp
     src/platform/paths.cpp
 )
@@ -246,3 +249,12 @@ target_compile_options(history_selection_test PRIVATE ${PROJECT_WARNINGS})
 
 add_test(NAME history_selection COMMAND history_selection_test)
 set_tests_properties(history_selection PROPERTIES TIMEOUT 30)
+
+# The history commands (--history, --clear, --clear-matching) driven end to
+# end through an in-process store, and the daemon's side of the protocol.
+add_executable(history_commands_test tests/history_commands_test.cpp)
+target_link_libraries(history_commands_test PRIVATE clipboard_core)
+target_compile_options(history_commands_test PRIVATE ${PROJECT_WARNINGS})
+
+add_test(NAME history_commands COMMAND history_commands_test)
+set_tests_properties(history_commands PROPERTIES TIMEOUT 30)

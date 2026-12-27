@@ -57,12 +57,15 @@
 
 #include "service.hpp"
 #include "ClipboardManager.h"
+#include "IpcProtocol.h"
+#include "platform/paths.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h> // must come before windows.h
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -81,6 +84,57 @@
 
 namespace
 {
+    // See the Unix counterpart in service_unix.cpp: the accept loop serves one
+    // connection at a time, so a silent client must not be able to stall it.
+    void configureConnection(SOCKET fd)
+    {
+        const DWORD timeoutMs = 2000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                   reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    }
+
+    // Reads up to the first newline. Returns false on timeout, disconnect, or
+    // a request over IpcProtocol::kMaxRequestBytes.
+    bool readRequestLine(SOCKET fd, std::string &out)
+    {
+        configureConnection(fd);
+        out.clear();
+        char buffer[512];
+        while (out.size() <= IpcProtocol::kMaxRequestBytes)
+        {
+            const int n = recv(fd, buffer, static_cast<int>(sizeof(buffer)), 0);
+            if (n <= 0)
+            {
+                return false;
+            }
+            out.append(buffer, static_cast<std::size_t>(n));
+            const std::size_t newline = out.find('\n');
+            if (newline != std::string::npos)
+            {
+                out.resize(newline);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // send() may write less than asked on a stream socket.
+    bool sendAll(SOCKET fd, const std::string &data)
+    {
+        std::size_t sent = 0;
+        while (sent < data.size())
+        {
+            const int chunk = static_cast<int>(std::min<std::size_t>(data.size() - sent, 1 << 20));
+            const int n = send(fd, data.data() + sent, chunk, 0);
+            if (n <= 0)
+            {
+                return false;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+
     // Where the daemon advertises its loopback port + access token. Replaces
     // the AF_UNIX socket file used previously. The token itself (not this
     // file's permissions, which are not hardened on Windows — see the file
@@ -209,7 +263,7 @@ int Service::stop()
     return EXIT_FAILURE;
 }
 
-void Service::createHistoryRequestSocket(ClipboardManager &manager)
+void Service::runRequestServer(ClipboardManager &manager)
 {
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
@@ -303,43 +357,18 @@ void Service::createHistoryRequestSocket(ClipboardManager &manager)
             continue;
         }
 
-        char buffer[256];
-        int bytes_read = recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-        if (bytes_read <= 0)
+        // Every request is "<token> <request>": the token proves the client
+        // could read the owner-only port file, i.e. that it is this user.
+        std::string line;
+        if (readRequestLine(client_fd, line))
         {
-            closesocket(client_fd);
-            continue;
-        }
-
-        // Trim trailing whitespace/newlines so the request matches whether the
-        // client sent "history <tok>", "history <tok>\n", or "...\r\n". (A
-        // request split across multiple reads is not handled here — fine for
-        // this short command on a local stream socket.)
-        std::string_view received_data(buffer, bytes_read);
-        while (!received_data.empty() &&
-               (received_data.back() == '\n' || received_data.back() == '\r' ||
-                received_data.back() == ' ' || received_data.back() == '\t'))
-        {
-            received_data.remove_suffix(1);
-        }
-
-        // Expected request: "history <token>". Split on the first space.
-        std::string_view command = received_data;
-        std::string_view client_token;
-        const auto space = received_data.find(' ');
-        if (space != std::string_view::npos)
-        {
-            command = received_data.substr(0, space);
-            client_token = received_data.substr(space + 1);
-        }
-
-        // Constant-ish comparison is unnecessary here — the token is high-entropy
-        // and the channel is loopback-only — so a plain compare is fine.
-        if (command == "history" && client_token == token)
-        {
-            std::string serialized_history = manager.serializeHistory();
-            send(client_fd, serialized_history.data(),
-                 static_cast<int>(serialized_history.length()), 0);
+            const std::size_t space = line.find(' ');
+            if (space != std::string::npos && line.compare(0, space, token) == 0)
+            {
+                const std::string reply =
+                    IpcProtocol::handle(manager, line.substr(space + 1), getHistoryFilePath());
+                sendAll(client_fd, reply);
+            }
         }
 
         closesocket(client_fd);
@@ -350,7 +379,7 @@ void Service::createHistoryRequestSocket(ClipboardManager &manager)
     WSACleanup();
 }
 
-void Service::requestHistory()
+bool Service::sendRequest(const std::string &request, std::string &reply)
 {
     // Read the daemon's advertised loopback port and access token.
     unsigned short port = 0;
@@ -359,24 +388,21 @@ void Service::requestHistory()
         std::ifstream port_file(portFilePath());
         if (!port_file.is_open() || !(port_file >> port) || !(port_file >> token) || port == 0)
         {
-            std::cerr << "Failed to connect to daemon socket. Is the daemon running?\n";
-            return;
+            return false;
         }
     }
 
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
     {
-        std::cerr << "WSAStartup failed.\n";
-        return;
+        return false;
     }
 
     SOCKET sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock == INVALID_SOCKET)
     {
-        std::cerr << "Failed to create socket.\n";
         WSACleanup();
-        return;
+        return false;
     }
 
     sockaddr_in addr{};
@@ -386,25 +412,32 @@ void Service::requestHistory()
 
     if (connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR)
     {
-        std::cerr << "Failed to connect to daemon socket. Is the daemon running?\n";
         closesocket(sock);
         WSACleanup();
-        return;
+        return false;
     }
 
-    const std::string request = "history " + token + "\n";
-    send(sock, request.data(), static_cast<int>(request.length()), 0);
-
-    char buffer[1024];
-    int bytes_received;
-    while ((bytes_received = recv(sock, buffer, sizeof(buffer) - 1, 0)) > 0)
+    configureConnection(sock);
+    if (!sendAll(sock, token + " " + request + "\n"))
     {
-        buffer[bytes_received] = '\0';
-        std::cout << buffer;
+        closesocket(sock);
+        WSACleanup();
+        return false;
+    }
+
+    reply.clear();
+    char buffer[4096];
+    int bytes_received;
+    while ((bytes_received = recv(sock, buffer, static_cast<int>(sizeof(buffer)), 0)) > 0)
+    {
+        reply.append(buffer, static_cast<std::size_t>(bytes_received));
     }
 
     closesocket(sock);
     WSACleanup();
+    // A timeout or reset mid-reply leaves a truncated answer; report failure
+    // rather than act on half a snapshot.
+    return bytes_received == 0;
 }
 
 #endif // _WIN32
